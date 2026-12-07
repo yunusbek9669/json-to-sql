@@ -2,7 +2,7 @@ use indexmap::IndexMap;
 use serde_json::{json, Value};
 
 use crate::guard::{Guard, WhitelistRule};
-use crate::parser::parse_source;
+use crate::parser::{literal, parse_source};
 
 /// Entry point. `op_value` is either a JSON object or a JSON array.
 pub fn process_operation(op_value: &Value, guard: &Guard) -> Value {
@@ -92,14 +92,21 @@ fn process_entry(
         }
     }
 
+    // The filter becomes the caller's `WHERE col = value`: anything it cannot express
+    // (another operator, `$or`, an unknown column) would silently widen the UPDATE.
+    if !source.or_groups.is_empty() {
+        return Err(format!("$or is not allowed in @operation '{}'", table_alias));
+    }
     if !source.filters.is_empty() {
         let mut filter_map: IndexMap<String, Value> = IndexMap::new();
         for filter in &source.filters {
-            // A dropped filter would widen the UPDATE, so an unknown column is an error.
+            if filter.operator != "eq" {
+                return Err(format!("@operation filter '{}' must be 'field: value' (equality only)", filter.field));
+            }
             let real_filter_col = real_column(rule, &filter.field).ok_or_else(|| {
                 format!("Column '{}' does not exist in table '{}'", filter.field, table_alias)
             })?;
-            filter_map.insert(real_filter_col, coerce_value(&filter.value));
+            filter_map.insert(real_filter_col, literal(&filter.value));
         }
         let mut entry = serde_json::Map::new();
         entry.insert("filter".to_string(), json!(filter_map));
@@ -112,10 +119,4 @@ fn process_entry(
     }
 
     Ok(())
-}
-
-fn coerce_value(s: &str) -> Value {
-    if let Ok(n) = s.parse::<i64>() { return json!(n); }
-    if let Ok(f) = s.parse::<f64>() { return json!(f); }
-    Value::String(s.to_string())
 }

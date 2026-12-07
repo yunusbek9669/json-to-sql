@@ -285,3 +285,20 @@ fn garbled_macros_are_an_error() {
     assert_eq!(v["isOk"], false);
     assert!(v["message"].as_str().unwrap().contains("Macros Parse Error"), "{v}");
 }
+
+/// `@operation` filters become the caller's `WHERE col = value`: only equality can be expressed,
+/// so another operator is an error (it silently became `=`), and values follow the same literal
+/// rules as `@data` (quoted → text, canonical integer → number, never a lossy float/null).
+#[test]
+fn operation_filters_are_exact_equality() {
+    for bad in ["u[id: 1, $or: [id: 2, id: 3]]", "u[id: > 5]", "u[id: in (1, 2)]", "u[id: 1..9]", "u[id: null]", "u[name: ~ a%]"] {
+        let v = parse(&format!(r#"{{"@operation":{{"{bad}":{{"name":"x"}}}}}}"#));
+        assert_eq!(v["isOk"], false, "must reject: {bad} → {v}");
+    }
+    let v = parse(r#"{"@operation":{"u[id: 42, name: 'a,b']":{"name":"x"}}}"#);
+    assert_eq!(v["data"]["update"][0]["filter"], serde_json::json!({"id": 42, "name": "a,b"}), "{v}");
+    for (raw, want) in [("NaN", "NaN"), ("1e400", "1e400"), ("007", "007"), ("1.5", "1.5")] {
+        let v = parse(&format!(r#"{{"@operation":{{"u[name: {raw}]":{{"name":"x"}}}}}}"#));
+        assert_eq!(v["data"]["update"][0]["filter"]["name"], want, "{raw}: {v}");
+    }
+}

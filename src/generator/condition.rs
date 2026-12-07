@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::Value;
 use crate::models::FilterRule;
 use crate::guard::Guard;
 use super::SqlGenerator;
@@ -84,17 +84,8 @@ impl SqlGenerator {
         }
     }
 
-    /// A canonical integer (`5`, `-7`) is bound as a JSON number; anything else is bound
-    /// verbatim as text. Going through f64 dropped leading zeros (`0012` -> 12), rounded
-    /// big integers and turned `NaN`/`inf` into null.
     pub(crate) fn next_param_numeric_or_string(&mut self, val: &str) -> String {
-        if let Some(s) = crate::parser::unquote(val) {
-            return self.next_param(Value::String(s));
-        }
-        match val.parse::<i64>() {
-            Ok(n) if n.to_string() == val => self.next_param(json!(n)),
-            _ => self.next_param(Value::String(val.to_string())),
-        }
+        self.next_param(crate::parser::literal(val))
     }
 
     pub(crate) fn next_param(&mut self, val: Value) -> String {

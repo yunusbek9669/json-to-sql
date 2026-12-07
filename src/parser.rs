@@ -139,6 +139,16 @@ pub(crate) fn unquote(s: &str) -> Option<String> {
     (!lone_quote).then(|| inner.replace("''", "'"))
 }
 
+/// A bound filter value: `'...'` is text; a canonical integer is a number; anything else
+/// stays text (a float parse turned `NaN`/`1e400` into null and `007` into 7).
+pub(crate) fn literal(s: &str) -> Value {
+    if let Some(text) = unquote(s) { return Value::String(text); }
+    match s.parse::<i64>() {
+        Ok(n) if n.to_string() == s => Value::from(n),
+        _ => Value::String(s.to_string()),
+    }
+}
+
 /// Parses the value part of a rule (everything after `field:`) into (operator, value).
 /// Values keep their quotes; they are removed when the value is bound (`unquote`).
 pub(crate) fn parse_operator_and_value(input: &str) -> (String, String) {

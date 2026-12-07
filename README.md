@@ -190,13 +190,15 @@ Haqiqiy DB ustun nomlarini yashirish yoki SQL ifodalarini virtual maydon sifatid
 
 | SQL Ifoda boshlanishi         | Qaytariladigan tip  |
 |-------------------------------|---------------------|
-| `EXISTS(...)`, `NOT EXISTS`   | `boolean`           |
-| `CASE WHEN ... THEN true`     | `boolean`           |
-| `CONCAT(...)`, `TO_CHAR(...)` | `character varying` |
-| `EXTRACT(...)`, `LENGTH(...)` | `numeric`           |
-| `TO_TIMESTAMP(...)`, `NOW()`  | `timestamp`         |
-| `COUNT(...)`, `SUM(...)`      | `numeric`           |
-| Boshqalar                     | `expression`        |
+| `EXISTS(...)`, `NOT EXISTS`, `... THEN true/false`, `::boolean` | `boolean` |
+| `::integer`, `::bigint` …     | `integer`           |
+| `CONCAT`, `TO_CHAR`, `UPPER`, `TRIM`, `REPLACE` …(…) | `character varying` |
+| `EXTRACT`, `LENGTH`, `POSITION`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` …(…) | `numeric` |
+| `TO_TIMESTAMP`, `TO_DATE`, `NOW`, `CURRENT_DATE` … | `timestamp` |
+| `JSON_BUILD_OBJECT`, `JSONB_AGG` …(…) | `json`  |
+| `ARRAY_AGG`, `ARRAY[...]`     | `array`             |
+| Boshqa ifoda                  | `virtual`           |
+| Oddiy ustun                   | bazadagi haqiqiy tip (`information_schema`) |
 
 ---
 
@@ -340,7 +342,17 @@ Tez-tez takrorlanadigan murakkab so'rovlarni oldindan tayyorlab, frontend tomoni
 
 ### 5. Tizim Introspeksiyasi (@info)
 
-Frontend uchun qaysi jadvallar, maydonlar va tiplar mavjudligini ko'rsatadi.
+Frontend uchun qaysi jadvallar, maydonlar va tiplar mavjudligini ko'rsatadi. Engine bazaga
+**so'rov yubormaydi** — `sql` qaytaradi, uni backend bajaradi (`params` = `null`).
+
+| Element | Ma'nosi |
+|---|---|
+| `@tables[*]` | Whitelist'dagi barcha jadvallar |
+| `@tables[emp, edu]` | Faqat shu aliaslar |
+| `@tables[employee~]` | `employee` bilan boshlanadigan barcha aliaslar (prefiks) |
+| `@relations` | Relation kalitlari (`@tables[...]` bilan birga — faqat o'sha jadvallarni bog'laydiganlari) |
+
+Yalang `"@tables"` (qiymatsiz) — xato: `@tables requires a value ...`.
 
 ```json
 { "@info": ["@tables[*]", "@relations"] }
@@ -377,7 +389,11 @@ SQL ni bazaga yuborib natija olasiz:
 
 - **Filtrsiz** `@source` → `insert` ro'yxatiga tushadi
 - **Filtri bor** `@source` → `update` ro'yxatiga tushadi (filter alohida ajratiladi)
-- Whitelist'da **yo'q ustun** → `rejected` ro'yxatiga tushadi (xatolik chiqarmaydi)
+- Whitelist'da **yo'q ustun** (yoziladigan maydonda) → `rejected` ro'yxatiga tushadi (xatolik chiqarmaydi)
+- **Filtr faqat tenglik** (`id: 42`, `code: 'a,b'`): u backendda `WHERE col = value` bo'ladi.
+  Boshqa operator (`>`, `in`, `..`, `~`, `null`), `$or` yoki whitelist'da yo'q filtr ustuni —
+  **xato**: jim tashlab ketilsa UPDATE so'ralganidan ko'p qatorga tegardi.
+- Filtr qiymati: `'...'` — matn (qo'shtirnoqsiz), butun son — son, qolgani (`007`, `1.5`) — matn.
 
 Bir so'rovda bir necha jadval aralash — **object** yoki **array** ko'rinishida beriladi:
 
@@ -569,7 +585,7 @@ try {
 
 ### 7. Xavfsizlik Modeli
 
-UAQ Engine ko'p qatlamli himoya tizimiga ega. Whitelist **majburiy**: berilmasa yoki bo'sh bo'lsa `isOk: false` ("Whitelist is required") — hech qachon "hammasi ochiq" emas.
+UAQ Engine ko'p qatlamli himoya tizimiga ega. Whitelist **majburiy**: berilmasa — `isOk: false` ("Whitelist is required"); bo'sh `{}` bo'lsa har qanday jadval `does not exist` bo'ladi. "Hammasi ochiq" rejim yo'q.
 
 | Qatlam                 | Himoya                                                                                                      |
 |------------------------|-------------------------------------------------------------------------------------------------------------|
@@ -636,6 +652,13 @@ alias[maydon: qiymat, $limit: N, $offset: N, $order: col DIR, $join: tur, $rel: 
 "@source": "emp[status: 1, id: 61480..66580, full_name: ~ Ali%, rank: in (1, 2, 3), $limit: 20]"
 ```
 
+**`$or` — YOKI guruhi:** `emp[deleted_at: null, $or: [status: 1, full_name: ~ 'A%']]` →
+`deleted_at IS NULL AND (status = :p1 OR full_name ILIKE :p2)`. Ichida yuqoridagi barcha
+operatorlar ishlaydi; guruhdan tashqaridagi filtrlar bilan `AND` orqali birlashadi.
+
+**Qiymat turi:** `=`, `!:`, `~` qiymati matn sifatida bog'lanadi (PostgreSQL ustun turiga o'zi
+keltiradi); `>`, `<`, `..`, `in` da kanonik butun son (`5`, `-7`) — son, qolgani (`007`, `1.5`) — matn.
+
 > **Foydalanuvchi matnini doim `'...'` ichida bering** (`'` → `''`): `full_name: 'Aliyev, Vali'`,
 > `name: ~ 'O''Brien%'`, `code: in ('a,b', 'c')`. Qo'shtirnoq ichidagi vergul/qavs qoidani
 > bo'lmaydi va ichidagi `..`, `null`, `>` operatorga aylanmaydi — qiymat har doim matn.
@@ -650,6 +673,7 @@ alias[maydon: qiymat, $limit: N, $offset: N, $order: col DIR, $join: tur, $rel: 
 | `$order`  | `$order: id DESC` | `ustun_nomi [ASC\|DESC]`; faqat **bitta** ustun (vergul qoidani ajratadi); ustun whitelist'da bo'lishi shart |
 | `$join`   | `$join: inner`    | JOIN turini qo'lda o'zgartirish                  |
 | `$rel`    | `$rel: emp_admin` | Bir necha relation bo'lganda aniq birini tanlash |
+| `$or`     | `$or: [a: 1, b: 2]` | `(a = 1 OR b = 2)` — YOKI guruhi             |
 
 **`$join` qiymatlari:**
 
@@ -1046,12 +1070,21 @@ Agar bir node'ning **barcha** `@fields` qiymatlari aggregate funksiya bo'lsa va 
 
 ```json
 {
-  "isOk":    true,
-  "sql":     "SELECT COALESCE(json_agg(t.uaq_data), '[]'::json) FROM (...) t",
-  "params":  { "p1": 1, "p2": "Aliyev%", "p3": 20 },
-  "message": "success"
+  "isOk":        true,
+  "sql":         "SELECT COALESCE(json_agg(t.uaq_data), '[]'::json) FROM (...) t",
+  "total":       "SELECT COUNT(*) FROM employee AS emp WHERE emp.status = :p1",
+  "totalParams": { "p1": 1 },
+  "params":      { "p1": 1, "p2": "Aliyev%" },
+  "message":     "success"
 }
 ```
+
+- `sql` bitta qator, bitta ustun qaytaradi — tayyor JSON (`@data[]` → massiv, `@data` → obyekt yoki `null`).
+- `total` / `totalParams` — **faqat `@data[]`** da: shu filtrlar bilan, LIMIT/OFFSET'siz jami son
+  (sahifalash uchun). `totalParams` — faqat `total` da ishlatilgan parametrlar; `params` ni
+  `total` ga bermang (PDO `HY093`).
+- Parametrlar nomlangan (`:p1`, `:p2` …). PDO va Spring `NamedParameterJdbcTemplate` ularni
+  to'g'ridan-to'g'ri qabul qiladi; boshqa drayverlar uchun → [Barcha Integratsiya Tillari](#barcha-integratsiya-tillari).
 
 ### Xatolik natijasi
 
@@ -1090,16 +1123,23 @@ SQL ni bazaga yuborib natija olasiz:
 
 ## Cheklovlar va Xatolar
 
-### Xavfsizlik sabab bloklanadigan so'rovlar
+### Mijoz ifodasida nima ruxsat etiladi (allowlist)
 
-| Nima             | Sabab                                          |
-|------------------|------------------------------------------------|
-| `SELECT`         | Subquery injection oldini olish                |
-| `DROP`, `DELETE` | Strukturaviy manipulyatsiya                    |
-| `UNION`          | Ma'lumot o'g'irlash vektori                    |
-| `--`, `/* */`    | Comment injection                              |
-| `;`              | Ko'p-so'rov injection                          |
-| `EXEC`, `COPY`   | Tizim darajasidagi xavfli operatorlar          |
+`@fields` ifodasi va hisoblangan filtr maydoni so'zma-so'z tekshiriladi; ro'yxatda **yo'q** har
+qanday so'z rad etiladi (qora ro'yxat emas — bo'sh joy/qator hiylalari bilan aylanib bo'lmaydi):
+
+| Tur | Ruxsat etilgan |
+|---|---|
+| Funksiyalar | `CONCAT` `CONCAT_WS` `SUBSTR` `SUBSTRING` `LEFT` `RIGHT` `REPLACE` `UPPER` `LOWER` `TRIM` `LTRIM` `RTRIM` `LENGTH` `CHAR_LENGTH` `POSITION` `COUNT` `SUM` `AVG` `MAX` `MIN` `COALESCE` `NULLIF` `GREATEST` `LEAST` `DATE_FORMAT` `TO_CHAR` `TO_TIMESTAMP` `TO_DATE` `NOW` `DATE_TRUNC` `EXTRACT` `AGE` `CAST` `ROUND` `CEIL` `FLOOR` `ABS` `POWER` `SQRT` `MOD` `SIGN` `SPLIT_PART` `JSON_EXTRACT_PATH_TEXT` `JSONB_EXTRACT_PATH_TEXT` `JSON_BUILD_OBJECT` |
+| Kalit so'zlar | `CASE WHEN THEN ELSE END` `AS` `IN` `IS` `NULL` `AND` `OR` `NOT` `TRUE` `FALSE` `BETWEEN` `LIKE` `ILIKE` `DISTINCT` `FROM` `FOR` `INTERVAL` `CURRENT_DATE` `CURRENT_TIMESTAMP` `CURRENT_TIME` `LEADING` `TRAILING` `BOTH` |
+| `EXTRACT(… FROM)` qismi | `YEAR` `MONTH` `DAY` `HOUR` `MINUTE` `SECOND` `EPOCH` `DOW` `DOY` `WEEK` `QUARTER` |
+| Tiplar (`::tip`, `CAST(x AS tip)`) | `text` `varchar` `char` `int` `int2/4/8` `integer` `bigint` `smallint` `numeric` `decimal` `real` `float4/8` `boolean` `bool` `date` `time` `timestamp` `timestamptz` `interval` `json` `jsonb` `uuid` |
+| Ustunlar | Faqat **joriy** jadvalning whitelist ustunlari (boshqa jadval `alias.col` — rad) |
+| Literal | `'matn'` (`''` — qo'shtirnoq), sonlar |
+
+Har doim rad: `SELECT`/`TABLE`/`VALUES`/`WITH`, `ORDER BY`/`GROUP BY`/`UNION` va h.k., sxemali
+chaqiruv (`pg_catalog.x()`), `;`, `--`, `/* */`, `E'...'`, `$$...$$`, muvozanatsiz qavs.
+Bu so'zlar faqat backend **macro** va whitelist mapping'larida (ishonchli SQL) ishlaydi.
 
 ### Umumiy xatolar va yechimlari
 
@@ -1113,6 +1153,12 @@ SQL ni bazaga yuborib natija olasiz:
 | `Invalid rule 'X': expected 'field: value'`     | `@source` qoidasida `:` yo'q                   | `maydon: qiymat` ko'rinishida yozing            |
 | `Macros Parse Error`                            | Backend bergan macros JSON buzuq               | Macro konfiguratsiyasini tuzating               |
 | `parents() string format supports only 1 field` | String formatda bir necha ustun               | `[col1, col2]` yoki `{k:col}` ishlatilsin       |
+| `Whitelist is required`                         | Whitelist berilmagan                          | Whitelist bering — "hammasi ochiq" rejim yo'q   |
+| `$limit must be a non-negative integer ...`     | `$limit`/`$offset` son emas yoki manfiy       | Butun son yozing                                |
+| `Unknown $join type ...` / `Invalid $rel ...`   | Noma'lum JOIN turi yoki yaroqsiz relation nomi | Jadvaldagi qiymatlardan foydalaning            |
+| `@tables requires a value ...`                  | `@info` da yalang `@tables`                    | `@tables[*]` yoki `@tables[a, b~]`              |
+| `@operation filter 'X' must be 'field: value' ...` | `@operation` filtrida `=` dan boshqa operator | Faqat `maydon: qiymat` yozing                 |
+| `$or is not allowed in @operation ...`          | `@operation` kalitida `$or`                    | Har bir qatorni alohida yozing                  |
 
 ### Chegaralar
 
@@ -1253,11 +1299,18 @@ from typing import Optional
 class UAQEngine:
     def __init__(self, so_path: str):
         self.lib = ctypes.CDLL(so_path)
-        self.lib.uaq_parse.restype           = ctypes.c_char_p
-        self.lib.uaq_parse.argtypes          = [ctypes.c_char_p] * 4
-        self.lib.uaq_inject_base64_files.restype  = ctypes.c_char_p
+        # restype c_void_p: c_char_p nusxa qaytaradi va free noto'g'ri xotirani bo'shatadi
+        self.lib.uaq_parse.restype                = ctypes.c_void_p
+        self.lib.uaq_parse.argtypes               = [ctypes.c_char_p] * 4
+        self.lib.uaq_inject_base64_files.restype  = ctypes.c_void_p
         self.lib.uaq_inject_base64_files.argtypes = [ctypes.c_char_p] * 3
-        self.lib.uaq_free_string.argtypes    = [ctypes.c_char_p]
+        self.lib.uaq_free_string.argtypes         = [ctypes.c_void_p]
+
+    def _take(self, ptr) -> dict:
+        try:
+            return json.loads(ctypes.string_at(ptr).decode())
+        finally:
+            self.lib.uaq_free_string(ptr)
 
     def parse(self, json_input: str, whitelist: str, relations: str,
               macros: Optional[str] = None) -> dict:
@@ -1267,9 +1320,7 @@ class UAQEngine:
             relations.encode(),
             macros.encode() if macros else None
         )
-        result = json.loads(raw.decode())
-        self.lib.uaq_free_string(raw)
-        return result
+        return self._take(raw)
 
     def inject_files(self, json_result: str, root_path: str, prefix: str) -> dict:
         raw = self.lib.uaq_inject_base64_files(
@@ -1277,9 +1328,7 @@ class UAQEngine:
             root_path.encode(),
             prefix.encode()
         )
-        result = json.loads(raw.decode())
-        self.lib.uaq_free_string(raw)
-        return result
+        return self._take(raw)
 
 # Ishlatish
 uaq    = UAQEngine('./libjson_to_sql.so')
@@ -1288,8 +1337,10 @@ result = uaq.parse(json_input, whitelist, relations)
 if not result['isOk']:
     raise ValueError(result['message'])
 
-# psycopg2 bilan
-cur.execute(result['sql'], result['params'])
+# psycopg2 `:p1` ni tanimaydi → `%(p1)s`; SQL ichidagi `%` → `%%`
+import re
+sql = re.sub(r'(?<!:):(p\d+)\b', r'%(\1)s', result['sql'].replace('%', '%%'))
+cur.execute(sql, result['params'])
 data = cur.fetchone()[0]    # JSON string
 ```
 
@@ -1302,31 +1353,31 @@ const ffi  = require('ffi-napi');
 const ref  = require('ref-napi');
 
 const lib = ffi.Library('./libjson_to_sql.so', {
-    uaq_parse: [
-        'string',
-        ['string', 'string', 'string', 'string']
-    ],
-    uaq_inject_base64_files: [
-        'string',
-        ['string', 'string', 'string']
-    ],
-    uaq_free_string: ['void', ['string']],
+    // 'pointer' — 'string' nusxa qaytaradi va asl xotirani bo'shatib bo'lmaydi
+    uaq_parse:               ['pointer', ['string', 'string', 'string', 'string']],
+    uaq_inject_base64_files: ['pointer', ['string', 'string', 'string']],
+    uaq_free_string:         ['void',    ['pointer']],
 });
+
+function take(ptr) {
+    try { return JSON.parse(ref.readCString(ptr, 0)); }
+    finally { lib.uaq_free_string(ptr); }
+}
 
 class UAQEngine {
     parse(jsonInput, whitelist, relations, macros = null) {
-        const raw    = lib.uaq_parse(jsonInput, whitelist, relations, macros);
-        const result = JSON.parse(raw);
-        lib.uaq_free_string(raw);
-        return result;
+        return take(lib.uaq_parse(jsonInput, whitelist, relations, macros));
     }
-
     injectFiles(jsonResult, rootPath, prefix) {
-        const raw    = lib.uaq_inject_base64_files(jsonResult, rootPath, prefix);
-        const result = JSON.parse(raw);
-        lib.uaq_free_string(raw);
-        return result;
+        return take(lib.uaq_inject_base64_files(jsonResult, rootPath, prefix));
     }
+}
+
+// node-postgres pozitsion ($1, $2 …) parametr kutadi: :pN → $N
+function toPositional(sql, params) {
+    const values = [];
+    const text = sql.replace(/(?<!:):p(\d+)\b/g, (_, n) => { values[n - 1] = params[`p${n}`]; return `$${n}`; });
+    return { text, values };
 }
 
 // Ishlatish (Express.js)
@@ -1343,7 +1394,7 @@ app.post('/api/query', async (req, res) => {
         return res.status(400).json({ error: result.message });
     }
 
-    const { rows } = await pool.query(result.sql, Object.values(result.params));
+    const { rows } = await pool.query(toPositional(result.sql, result.params));
     res.json(rows[0]);
 });
 ```
@@ -1461,7 +1512,35 @@ cargo build --release
 # Natija:
 # target/release/libjson_to_sql.so   (Linux)
 # target/release/libjson_to_sql.dylib (macOS)
-# target/release/json_to_sql.dll      (Windows)
+# target/release/json_to_sql.dll      (Windows'da build qilinganda)
+
+# Linux'dan Windows uchun (mingw-w64 o'rnatilgan bo'lsin)
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+# → target/x86_64-pc-windows-gnu/release/json_to_sql.dll
+```
+
+> C ABI (`uaq_parse`, `uaq_inject_base64_files`, `uaq_free_string`) barqaror — kutubxonani
+> almashtirish uchun chaqiruvchi kodni o'zgartirish shart emas. Lekin `.so` jarayonga bir marta
+> yuklanadi: almashtirilgandan keyin PHP-FPM/worker'larni **qayta yuklang** (`systemctl reload php*-fpm`),
+> aks holda eski versiya ishlashda davom etadi.
+
+### Rust'dan chaqirish
+
+FFI funksiyalari `unsafe extern "C"` (xom ko'rsatkich qabul qiladi), shuning uchun Rust'dan
+chaqiruv `unsafe { ... }` ichida bo'ladi va natija `uaq_free_string` bilan bo'shatiladi:
+
+```rust
+use std::ffi::{CStr, CString};
+use json_to_sql::api::{uaq_parse, uaq_free_string};
+
+let (q, wl) = (CString::new(query)?, CString::new(whitelist)?);
+let json = unsafe {
+    let p = uaq_parse(q.as_ptr(), wl.as_ptr(), std::ptr::null(), std::ptr::null());
+    let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+    uaq_free_string(p);
+    s
+};
 ```
 
 ### .so Faylini Joylashtirish (Linux)
@@ -1494,6 +1573,12 @@ cargo test test_parents_cte_generation -- --nocapture
 
 # Reliz rejimida test
 cargo test --release
+
+# Generatsiya qilingan SQL'ni haqiqiy PostgreSQL'da EXPLAIN bilan tekshirish (ixtiyoriy)
+UAQ_TEST_PG_URL=postgres://user:pass@127.0.0.1:5432/db cargo test --test postgres_tests
+
+# Fuzz: ko'proq tasodifiy kirish (standart 3000)
+UAQ_FUZZ_ITERS=200000 cargo test --release --test fuzz_tests
 ```
 
 ---
@@ -1551,10 +1636,12 @@ $db->query($result['sql']);                          // params yo'q — injectio
 $db->query($result['sql'] . " LIMIT " . $limit);    // qo'shimcha birlashtirish
 ```
 
-**❌ Noto'g'ri: Whitelist'siz ishlatish (produksiyada)**
+**❌ Noto'g'ri: Foydalanuvchi matnini qo'shtirnoqsiz `@source` ga qo'shish**
 ```php
-// Test muhitida mumkin, lekin produksiyada XAVFLI
-$result = $uaq->parse($json, '{}', $relations);  // bo'sh whitelist
+// "Ali, $limit: 1" kiritilsa — qo'shimcha qoida bo'lib qoladi
+$source = "emp[full_name: ~ {$search}%]";
+// To'g'ri: '...' ichida, ' → ''
+$source = "emp[full_name: ~ '" . str_replace("'", "''", $search) . "%']";
 ```
 
 ---
@@ -1635,8 +1722,11 @@ alias[
   maydon: > qiymat         → >
   maydon: < qiymat         → <
   maydon: qiymat1..qiymat2 → BETWEEN
-  maydon: ~ pattern%       → LIKE
-  maydon: in (1, 2, 3)    → IN
+  maydon: ~ pattern%       → ILIKE
+  maydon: in (1, 2, 3)     → IN  (max 1000)
+  maydon: null / !null     → IS NULL / IS NOT NULL
+  maydon: 'O''Brien, Ali'  → = (har doim matn; ichidagi , .. > oddiy belgi)
+  $or: [a: 1, b: 2]        → (a = 1 OR b = 2)
 
   $limit:  N               → LIMIT N  (max 10 000)
   $offset: N               → OFFSET N  (max 1 000 000)
@@ -1676,6 +1766,6 @@ alias[
 
 ### Chiqish formati
 ```json
-{ "isOk": true,  "sql": "...", "params": {"p1": 1}, "message": "success" }
+{ "isOk": true,  "sql": "...", "params": {"p1": 1}, "total": "...", "totalParams": {...}, "message": "success" }
 { "isOk": false, "sql": null,  "params": null,       "message": "Xato..." }
 ```
