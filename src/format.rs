@@ -1,57 +1,57 @@
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
+/// Larger files stay as their path: the whole file is read into memory and grows by 4/3
+/// as base64, so one huge file would exhaust the host process.
+pub const MAX_INLINE_FILE_BYTES: u64 = 20 << 20;
+
 pub fn process_files_in_json(json_val: &mut Value, root_dir: &str, trigger: &str) {
+    // A missing root means no file can be inside it: leave every path untouched.
+    if let Ok(root) = std::fs::canonicalize(root_dir) {
+        inline_files(json_val, &root, trigger);
+    }
+}
+
+fn inline_files(json_val: &mut Value, root: &Path, trigger: &str) {
     match json_val {
-        Value::Object(map) => {
-            for (_, v) in map.iter_mut() {
-                process_files_in_json(v, root_dir, trigger);
-            }
-        }
-        Value::Array(arr) => {
-            for v in arr.iter_mut() {
-                process_files_in_json(v, root_dir, trigger);
-            }
-        }
-        Value::String(s) => {
-            if s.starts_with(trigger) {
-                let mut path = PathBuf::from(root_dir);
-                let clean_s = s.trim_start_matches(['/', '\\']);
-                let normalized = clean_s.replace('\\', "/");
-                path.push(&normalized);
-
-                // Canonicalize to resolve any `..` sequences, then verify the
-                // resolved path is still inside root_dir — prevents path traversal.
-                let canonical_root = match std::fs::canonicalize(root_dir) {
-                    Ok(p) => p,
-                    Err(_) => return,
-                };
-                let canonical_path = match std::fs::canonicalize(&path) {
-                    Ok(p) => p,
-                    Err(_) => return,
-                };
-                if !canonical_path.starts_with(&canonical_root) {
-                    return;
-                }
-
-                if let Ok(bytes) = std::fs::read(&path) {
-                    let b64 = STANDARD.encode(&bytes);
-                    let ext = path.extension().and_then(|ex| ex.to_str()).unwrap_or("");
-                    let mime = match ext.to_lowercase().as_str() {
-                        "jpg" | "jpeg" => "image/jpeg",
-                        "png" => "image/png",
-                        "gif" => "image/gif",
-                        "webp" => "image/webp",
-                        "pdf" => "application/pdf",
-                        "svg" => "image/svg+xml",
-                        "mp4" => "video/mp4",
-                        _ => "application/octet-stream",
-                    };
-                    *s = format!("data:{};base64,{}", mime, b64);
-                }
+        Value::Object(map) => map.values_mut().for_each(|v| inline_files(v, root, trigger)),
+        Value::Array(arr) => arr.iter_mut().for_each(|v| inline_files(v, root, trigger)),
+        Value::String(s) if s.starts_with(trigger) => {
+            if let Some(data_uri) = read_as_data_uri(root, s) {
+                *s = data_uri;
             }
         }
         _ => {}
     }
+}
+
+fn read_as_data_uri(root: &Path, rel: &str) -> Option<String> {
+    let mut path = PathBuf::from(root);
+    path.push(rel.trim_start_matches(['/', '\\']).replace('\\', "/"));
+
+    // Canonicalize resolves `..` and symlinks; the resolved path must stay inside root,
+    // and it is the resolved path that is read (no re-resolution between check and read).
+    let canonical = std::fs::canonicalize(&path).ok()?;
+    if !canonical.starts_with(root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if !meta.is_file() || meta.len() > MAX_INLINE_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&canonical).ok()?;
+
+    let ext = canonical.extension().and_then(|ex| ex.to_str()).unwrap_or("");
+    let mime = match ext.to_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    };
+    Some(format!("data:{};base64,{}", mime, STANDARD.encode(&bytes)))
 }

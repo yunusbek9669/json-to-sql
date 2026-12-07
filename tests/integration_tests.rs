@@ -43,7 +43,10 @@ fn test_compact_format() {
     let mut rels = std::collections::HashMap::new();
     rels.insert("personal<->org".to_string(), "INNER JOIN @table ON @1.org_id = @2.id".to_string());
     rels.insert("personal<->pos".to_string(), "LEFT JOIN @table ON @1.pos_id = @2.id".to_string());
-    let gen_inst = generator::SqlGenerator::new(None, Some(rels));
+    let wl: indexmap::IndexMap<String, serde_json::Value> = serde_json::from_value(
+        json!({"personal": ["*"], "org": ["*"], "pos": ["*"]})
+    ).unwrap();
+    let gen_inst = generator::SqlGenerator::new(Some(wl), Some(rels));
     let result = gen_inst.generate(root).expect("Should generate");
 
     let sql_str = result.sql.as_ref().unwrap();
@@ -57,7 +60,7 @@ fn test_compact_format() {
     assert!(sql_str.contains("INNER JOIN org ON personal.org_id = org.id"));
     assert!(sql_str.contains("LIMIT 15"));
     assert!(sql_str.contains("ORDER BY personal.id DESC"));
-    assert!(result.params.as_ref().unwrap().len() > 0);
+    assert!(!result.params.as_ref().unwrap().is_empty());
     
     let serialized = serde_json::to_string_pretty(&result).unwrap();
     println!("Generated SQL:\n{}", serialized);
@@ -232,11 +235,11 @@ fn test_left_join_filter_in_on_clause() {
 
 #[test]
 fn test_info_endpoint() {
-    let json_input = "{\"@info\": [\"@tables[*]\", \"@relations\"]}\0".as_ptr() as *const c_char;
-    let whitelist_input = "{\"employee:emp\": {\"unique\": \"id\", \"full_name\": \"CONCAT(name)\"}, \"org\": [\"*\"]}\0".as_ptr() as *const c_char;
-    let relations_input = "{\"emp->org\": \"JOIN\", \"org->dept\": \"JOIN\"}\0".as_ptr() as *const c_char;
+    let json_input = c"{\"@info\": [\"@tables[*]\", \"@relations\"]}".as_ptr();
+    let whitelist_input = c"{\"employee:emp\": {\"unique\": \"id\", \"full_name\": \"CONCAT(name)\"}, \"org\": [\"*\"]}".as_ptr();
+    let relations_input = c"{\"emp->org\": \"JOIN\", \"org->dept\": \"JOIN\"}".as_ptr();
 
-    let result_ptr = uaq_parse(json_input, whitelist_input, relations_input, std::ptr::null());
+    let result_ptr = unsafe { uaq_parse(json_input, whitelist_input, relations_input, std::ptr::null()) };
     assert!(!result_ptr.is_null());
 
     let c_str = unsafe { CStr::from_ptr(result_ptr) };
@@ -256,20 +259,20 @@ fn test_info_endpoint() {
     assert!(sql.contains("emp->org"));
     assert!(sql.contains("org->dept"));
     
-    uaq_free_string(result_ptr);
+    unsafe { uaq_free_string(result_ptr) };
 }
 
 #[test]
 fn test_info_tables_empty_brackets_error() {
     // @tables (bare) and @tables[] (empty) must both return isOk=false
-    let json_input = "{\"@info\": [\"@tables[]\"]}\0".as_ptr() as *const c_char;
-    let whitelist_input = "{\"employee:emp\": [\"id\"]}\0".as_ptr() as *const c_char;
+    let json_input = c"{\"@info\": [\"@tables[]\"]}".as_ptr();
+    let whitelist_input = c"{\"employee:emp\": [\"id\"]}".as_ptr();
 
-    let result_ptr = uaq_parse(json_input, whitelist_input, std::ptr::null(), std::ptr::null());
+    let result_ptr = unsafe { uaq_parse(json_input, whitelist_input, std::ptr::null(), std::ptr::null()) };
     assert!(!result_ptr.is_null());
 
     let result_str = unsafe { CStr::from_ptr(result_ptr).to_str().unwrap().to_string() };
-    uaq_free_string(result_ptr);
+    unsafe { uaq_free_string(result_ptr) };
 
     let v: serde_json::Value = serde_json::from_str(&result_str).unwrap();
     assert_eq!(v["isOk"], false, "Empty @tables[] must return error: {}", result_str);
@@ -278,11 +281,11 @@ fn test_info_tables_empty_brackets_error() {
     println!("Empty brackets error: {}", msg);
 
     // @tables (bare, no brackets) must also return an error
-    let json_bare = "{\"@info\": [\"@tables\"]}\0".as_ptr() as *const c_char;
-    let wl = "{\"employee:emp\": [\"id\"]}\0".as_ptr() as *const c_char;
-    let ptr2 = uaq_parse(json_bare, wl, std::ptr::null(), std::ptr::null());
+    let json_bare = c"{\"@info\": [\"@tables\"]}".as_ptr();
+    let wl = c"{\"employee:emp\": [\"id\"]}".as_ptr();
+    let ptr2 = unsafe { uaq_parse(json_bare, wl, std::ptr::null(), std::ptr::null()) };
     let s2 = unsafe { CStr::from_ptr(ptr2).to_str().unwrap().to_string() };
-    uaq_free_string(ptr2);
+    unsafe { uaq_free_string(ptr2) };
     let v2: serde_json::Value = serde_json::from_str(&s2).unwrap();
     assert_eq!(v2["isOk"], false, "Bare @tables must also return error: {}", s2);
 }
@@ -351,7 +354,7 @@ fn test_user_complex_mapping() {
       "department_basic<->inner_org": "INNER JOIN @table ON @1.command_organization_id = @2.id AND @1.status = 1"
     }"#, "\0").as_ptr() as *const c_char;
 
-    let result_ptr = uaq_parse(json_input, whitelist_input, relations_input, std::ptr::null());
+    let result_ptr = unsafe { uaq_parse(json_input, whitelist_input, relations_input, std::ptr::null()) };
     assert!(!result_ptr.is_null());
 
     let c_str = unsafe { CStr::from_ptr(result_ptr) };
@@ -367,7 +370,7 @@ fn test_user_complex_mapping() {
     assert!(sql.contains("org.name_uz"));
     // Since it's aliased natively
     
-    uaq_free_string(result_ptr);
+    unsafe { uaq_free_string(result_ptr) };
 }
 
 #[test]
@@ -480,7 +483,7 @@ fn test_parents_custom_key_syntax() {
 fn test_security_fixes() {
     let mut wl = indexmap::IndexMap::new();
     wl.insert("employee:emp".to_string(), json!(["id", "status", "name", "role"]));
-    let mut rels = std::collections::HashMap::new();
+    let rels = std::collections::HashMap::new();
 
     // ── FIX #1: CASE SELECT without space ──────────────────────────────────
     let json1 = r#"{"@data[]":{"@source":"emp","@fields":{"x":"CASE WHEN(SELECT(1))=1 THEN id ELSE id END"}}}"#;
@@ -489,22 +492,22 @@ fn test_security_fixes() {
     assert!(r1.is_err(), "CASE SELECT( should be blocked: {:?}", r1);
 
     // ── FIX #2: IN operator comma split ────────────────────────────────────
-    let src2 = parser::parse_source("emp[role: in (1, 2, 3), status: 1]");
+    let src2 = parser::parse_source("emp[role: in (1, 2, 3), status: 1]").unwrap();
     assert_eq!(src2.filters.len(), 2, "IN filter must be parsed as one unit, not split");
     assert_eq!(src2.filters[0].operator, "in");
     assert_eq!(src2.filters[0].value.trim(), "(1, 2, 3)");
 
     // ── FIX #3: $order must be validated at parse time ─────────────────────
-    let src3a = parser::parse_source("emp[$order: id DESC]");
+    let src3a = parser::parse_source("emp[$order: id DESC]").unwrap();
     assert!(src3a.order.is_some(), "$order valid");
     let src3b = parser::parse_source("emp[$order: id; DROP TABLE users]");
-    assert!(src3b.order.is_none(), "malicious $order must be discarded");
+    assert!(src3b.is_err(), "malicious $order must be rejected");
 
     // ── FIX #4: $join must only accept known values ────────────────────────
-    let src4a = parser::parse_source("emp[$join: left]");
+    let src4a = parser::parse_source("emp[$join: left]").unwrap();
     assert_eq!(src4a.join_type.as_deref(), Some("left"));
     let src4b = parser::parse_source("emp[$join: LEFT UNION SELECT 1]");
-    assert!(src4b.join_type.is_none(), "malicious $join must be discarded");
+    assert!(src4b.is_err(), "malicious $join must be rejected");
 
     // ── FIX #5: SELECT in any field blocked by threats ─────────────────────
     let json5 = r#"{"@data":{"@source":"emp","@fields":{"x":"SELECT id FROM emp"}}}"#;
@@ -513,7 +516,7 @@ fn test_security_fixes() {
     assert!(r5.is_err(), "SELECT in @fields must be blocked");
 
     // ── FIX #9: $limit capped at MAX_QUERY_LIMIT (10_000) ─────────────────
-    let src9 = parser::parse_source("emp[$limit: 18446744073709551615]");
+    let src9 = parser::parse_source("emp[$limit: 18446744073709551615]").unwrap();
     assert!(src9.limit.unwrap() <= 10_000, "$limit must be capped");
 
     println!("All security fix tests passed ✓");
@@ -631,11 +634,11 @@ fn test_operation_object_update_and_insert() {
     let json_c = std::ffi::CString::new(json_input).unwrap();
     let wl_c   = std::ffi::CString::new(whitelist).unwrap();
 
-    let ptr = uaq_parse(json_c.as_ptr(), wl_c.as_ptr(), std::ptr::null(), std::ptr::null());
+    let ptr = unsafe { uaq_parse(json_c.as_ptr(), wl_c.as_ptr(), std::ptr::null(), std::ptr::null()) };
     assert!(!ptr.is_null());
 
     let result_str = unsafe { CStr::from_ptr(ptr).to_str().unwrap().to_string() };
-    uaq_free_string(ptr);
+    unsafe { uaq_free_string(ptr) };
 
     let v: serde_json::Value = serde_json::from_str(&result_str).unwrap();
     assert_eq!(v["isOk"], true, "Expected isOk=true, got: {}", result_str);
@@ -672,9 +675,9 @@ fn test_operation_array_same_table_twice() {
     let json_c = std::ffi::CString::new(json_input).unwrap();
     let wl_c   = std::ffi::CString::new(whitelist).unwrap();
 
-    let ptr = uaq_parse(json_c.as_ptr(), wl_c.as_ptr(), std::ptr::null(), std::ptr::null());
+    let ptr = unsafe { uaq_parse(json_c.as_ptr(), wl_c.as_ptr(), std::ptr::null(), std::ptr::null()) };
     let result_str = unsafe { CStr::from_ptr(ptr).to_str().unwrap().to_string() };
-    uaq_free_string(ptr);
+    unsafe { uaq_free_string(ptr) };
 
     let v: serde_json::Value = serde_json::from_str(&result_str).unwrap();
     assert_eq!(v["isOk"], true, "Expected isOk=true, got: {}", result_str);
@@ -700,9 +703,9 @@ fn test_operation_rejected_unknown_field() {
     let json_c = std::ffi::CString::new(json_input).unwrap();
     let wl_c   = std::ffi::CString::new(whitelist).unwrap();
 
-    let ptr = uaq_parse(json_c.as_ptr(), wl_c.as_ptr(), std::ptr::null(), std::ptr::null());
+    let ptr = unsafe { uaq_parse(json_c.as_ptr(), wl_c.as_ptr(), std::ptr::null(), std::ptr::null()) };
     let result_str = unsafe { CStr::from_ptr(ptr).to_str().unwrap().to_string() };
-    uaq_free_string(ptr);
+    unsafe { uaq_free_string(ptr) };
 
     let v: serde_json::Value = serde_json::from_str(&result_str).unwrap();
     assert_eq!(v["isOk"], true);
@@ -715,7 +718,9 @@ fn test_operation_rejected_unknown_field() {
 }
 
 #[test]
-fn test_operation_threat_in_value() {
+fn test_operation_value_is_data() {
+    // @operation emits no SQL: the caller binds values as prepared-statement params,
+    // so SQL-looking text is data and comes back unchanged.
     let json_input = r#"{
         "@operation": {
             "emp": { "l_name": "Ali'; DROP TABLE employees; --" }
@@ -727,12 +732,13 @@ fn test_operation_threat_in_value() {
     let json_c = std::ffi::CString::new(json_input).unwrap();
     let wl_c   = std::ffi::CString::new(whitelist).unwrap();
 
-    let ptr = uaq_parse(json_c.as_ptr(), wl_c.as_ptr(), std::ptr::null(), std::ptr::null());
+    let ptr = unsafe { uaq_parse(json_c.as_ptr(), wl_c.as_ptr(), std::ptr::null(), std::ptr::null()) };
     let result_str = unsafe { CStr::from_ptr(ptr).to_str().unwrap().to_string() };
-    uaq_free_string(ptr);
+    unsafe { uaq_free_string(ptr) };
 
     let v: serde_json::Value = serde_json::from_str(&result_str).unwrap();
-    assert_eq!(v["isOk"], false, "Should fail on SQL injection attempt");
+    assert_eq!(v["isOk"], true, "{v}");
+    assert_eq!(v["data"]["insert"][0]["employees"]["last_name"], "Ali'; DROP TABLE employees; --");
 }
 
 #[test]
@@ -1119,7 +1125,7 @@ fn test_or_group() {
     ]);
 
     // 1. Parse: $or: [...] — or_groups to'g'ri parse qilinishi
-    let src = parser::parse_source("employee[$or: [nameUz: ~ Ali%, nameRu: ~ Ali%]]");
+    let src = parser::parse_source("employee[$or: [nameUz: ~ Ali%, nameRu: ~ Ali%]]").unwrap();
     assert_eq!(src.filters.len(), 0, "filters bo'sh bo'lishi kerak");
     assert_eq!(src.or_groups.len(), 1, "bitta or_group bo'lishi kerak");
     assert_eq!(src.or_groups[0].len(), 2, "or_group ichida 2 ta filter");
@@ -1145,7 +1151,7 @@ fn test_or_group() {
     assert!(sql.contains("LIKE"), "SQL da LIKE bo'lishi kerak");
 
     // 3. AND + OR birga
-    let src2 = parser::parse_source("employee[status: 1, $or: [nameUz: ~ Vali%, nameRu: ~ Vali%]]");
+    let src2 = parser::parse_source("employee[status: 1, $or: [nameUz: ~ Vali%, nameRu: ~ Vali%]]").unwrap();
     assert_eq!(src2.filters.len(), 1, "bitta AND filter");
     assert_eq!(src2.or_groups.len(), 1, "bitta OR group");
 
@@ -1322,8 +1328,9 @@ fn test_array_fields_with_flattened_macro_child() {
 
 #[test]
 fn test_raw_expression_in_fields() {
-    // @fields value as {"expression": "CASE WHEN..."} should be treated as trusted raw SQL.
+    // A macro @fields value {"expression": "CASE WHEN..."} is trusted raw SQL (backend-defined).
     // The expression must be prefixed with the child table alias and injected into the SQL.
+    // The same object sent in the client query is rejected — see tests/security_tests.rs.
     use std::collections::HashMap;
     use indexmap::IndexMap;
     use serde_json::json;
@@ -1339,7 +1346,6 @@ fn test_raw_expression_in_fields() {
     let whitelist: IndexMap<String, serde_json::Value> =
         serde_json::from_value(whitelist_json).unwrap();
 
-    // Child with a raw CASE expression in @fields
     let macro_def = json!({
         "@source": "employeePosition",
         "@flatten": true,
@@ -1357,7 +1363,8 @@ fn test_raw_expression_in_fields() {
     let json_input = r#"{
         "@data": {
             "@source": "employee[id: 1]",
-            "@fields": ["id", "positionTitle"]
+            "@fields": ["id", "positionTitle"],
+            "pos": { "@source": "employeePositionMacro" }
         }
     }"#;
 
@@ -1367,32 +1374,12 @@ fn test_raw_expression_in_fields() {
         "LEFT JOIN @table ON @1.id = @2.employee_id".to_string(),
     );
 
-    // We directly parse and check, since the macro is embedded in children via JSON
-    // Build the JSON with the macro child inline instead
-    let json_with_child = r#"{
-        "@data": {
-            "@source": "employee[id: 1]",
-            "@fields": ["id", "positionTitle"],
-            "pos": {
-                "@source": "employeePosition",
-                "@flatten": true,
-                "@fields": {
-                    "positionId": "positionId",
-                    "positionTitle": {
-                        "expression": "CASE WHEN is_disposal = TRUE THEN 'Disposed' ELSE position_name_uz END",
-                        "params": []
-                    }
-                }
-            }
-        }
-    }"#;
+    let root = parser::parse_json(json_input, Some(&macros)).expect("Should parse");
 
-    let root = parser::parse_json(json_with_child, None).expect("Should parse");
-
-    // Verify the raw expression was stored with __raw__: prefix
+    // Verify the raw expression was stored with the trusted-raw prefix
     let pos_child = root.children.iter().find(|c| c.name == "pos").expect("pos child");
     let title_val = pos_child.fields.get("positionTitle").expect("positionTitle field");
-    assert!(title_val.starts_with("__raw__:"), "Raw expression must have __raw__: prefix");
+    assert!(title_val.starts_with(parser::RAW_PREFIX), "Raw expression must have the raw prefix");
 
     let gen_inst = generator::SqlGenerator::new(Some(whitelist), Some(rels));
     let result = gen_inst.generate(root).expect("Should generate SQL");
@@ -1414,7 +1401,6 @@ fn test_macro_computed_alias_selected_by_array() {
     use json_to_sql::generator;
     use indexmap::IndexMap;
     use serde_json::{json, Value};
-    use std::collections::HashMap;
 
     let json_input = r#"{"@data":{"@source":"collector[id: 5]","@fields":["docDate","jshshir","fullName","birthday"]}}"#;
 

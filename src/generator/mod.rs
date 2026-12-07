@@ -9,34 +9,65 @@ use serde_json::Value;
 use crate::models::{ParseResult, QueryNode};
 use crate::guard::Guard;
 
+/// A WHERE condition with the alias of the table it filters. Routing (root subquery vs outer
+/// query, total COUNT) goes by `alias`: the SQL text may start with `(` (OR group) or a
+/// function (computed field), so its prefix does not tell the owner.
+pub(crate) struct Where {
+    pub alias: String,
+    pub sql: String,
+}
+
+fn join_wheres<'a>(wheres: impl IntoIterator<Item = &'a Where>) -> String {
+    wheres.into_iter().map(|w| w.sql.as_str()).collect::<Vec<_>>().join(" AND ")
+}
+
+/// Names of the `:pN` placeholders in `sql` (`p1`, `p10`, ...), matched whole.
+fn placeholders(sql: &str) -> HashSet<&str> {
+    let b = sql.as_bytes();
+    let mut out = HashSet::new();
+    for (i, _) in sql.match_indices(":p") {
+        let start = i + 1;
+        let end = start + 1 + b[start + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let whole = b.get(end).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
+        if end > start + 1 && whole {
+            out.insert(&sql[start..end]);
+        }
+    }
+    out
+}
+
 pub struct SqlGenerator {
     pub(crate) param_counter: usize,
     pub(crate) params: IndexMap<String, Value>,
     pub(crate) froms: Vec<String>,
     pub(crate) joins: Vec<String>,
-    pub(crate) wheres: Vec<String>,
+    pub(crate) wheres: Vec<Where>,
     pub(crate) guard: Guard,
     pub(crate) relations: HashMap<String, String>,
     /// Track already-joined aliases to avoid duplicates in auto-path resolution
     pub(crate) joined_aliases: HashSet<String>,
     /// Cached adjacency graph built from relations (for BFS path discovery)
-    pub(crate) relation_graph: HashMap<String, Vec<String>>,
+    /// Built on the first BFS lookup: most queries name a direct relation and never need it.
+    pub(crate) relation_graph: std::cell::OnceCell<HashMap<String, Vec<String>>>,
 }
 
 impl SqlGenerator {
     pub fn new(whitelist: Option<IndexMap<String, serde_json::Value>>, relations: Option<HashMap<String, String>>) -> Self {
+        Self::with_guard(Guard::new(whitelist), relations)
+    }
+
+    pub fn with_guard(guard: Guard, relations: Option<HashMap<String, String>>) -> Self {
         let rels = relations.unwrap_or_default();
-        let relation_graph = Self::build_relation_graph(&rels);
         Self {
             param_counter: 0,
             params: IndexMap::new(),
             froms: Vec::new(),
             joins: Vec::new(),
             wheres: Vec::new(),
-            guard: Guard::new(whitelist),
+            guard,
             relations: rels,
             joined_aliases: HashSet::new(),
-            relation_graph,
+            relation_graph: std::cell::OnceCell::new(),
         }
     }
 
@@ -77,7 +108,7 @@ impl SqlGenerator {
         let trimmed = join_str.trim();
         let upper = trimmed.to_uppercase();
         let prefixes = ["INNER JOIN ", "LEFT JOIN ", "RIGHT JOIN ", "FULL JOIN ", "CROSS JOIN "];
-        let offset = prefixes.iter().find_map(|p| upper.starts_with(p).then(|| p.len()))?;
+        let offset = prefixes.iter().find_map(|p| upper.starts_with(p).then_some(p.len()))?;
         let rest = &trimmed[offset..];
         let before_on = rest.split(" ON ").next()?.trim();
         let upper_before_on = before_on.to_uppercase();
@@ -89,6 +120,10 @@ impl SqlGenerator {
     }
 
     pub fn generate(mut self, root: QueryNode) -> Result<ParseResult, String> {
+        // Fail closed: every Guard check is skipped when there is no whitelist.
+        if !self.guard.has_whitelist() {
+            return Err("Whitelist is required".to_string());
+        }
         let child_args = self.process_node(&root, None)?;
         let json_obj_expr = format!("json_build_object({})", child_args.join(", "));
 
@@ -133,23 +168,19 @@ impl SqlGenerator {
             && !self.froms.is_empty();
 
         // Conditions that affect root row count — populated below, used for total COUNT.
-        let mut total_count_wheres: Vec<String> = Vec::new();
+        let mut total_count_wheres: Vec<Where> = Vec::new();
+        let root_alias_name = root.source.as_ref().map(|s| s.table_name.clone()).unwrap_or_default();
+        let filters_root = |w: &Where| w.alias == root_alias_name || filter_aliases.contains(&w.alias);
 
         if use_root_subquery {
             let root_alias = root.source.as_ref().map(|s| s.table_name.as_str()).unwrap_or("");
-            let root_prefix = format!("{}.", root_alias);
 
             // Route WHERE conditions:
             //   root-table columns + INNER-JOIN-table columns  → subquery WHERE
             //   everything else (LEFT JOIN tables)             → outer WHERE
             let all_wheres = std::mem::take(&mut self.wheres);
-            let (subq_wheres, outer_wheres): (Vec<String>, Vec<String>) =
-                all_wheres.into_iter().partition(|w| {
-                    w.starts_with(&root_prefix)
-                        || filter_aliases.iter().any(|a| w.starts_with(&format!("{}.", a)))
-                });
-
-            total_count_wheres = subq_wheres.clone();
+            let (subq_wheres, outer_wheres): (Vec<Where>, Vec<Where>) =
+                all_wheres.into_iter().partition(|w| filters_root(w));
 
             // Root subquery: root table + INNER JOINs + their conditions + LIMIT.
             // Selecting only root_alias.* avoids column-name ambiguity when both tables
@@ -163,13 +194,13 @@ impl SqlGenerator {
                 root_sub.push_str(&format!("\n    {}", j));
             }
             if !subq_wheres.is_empty() {
-                root_sub.push_str(&format!("\n    WHERE {}", subq_wheres.join(" AND ")));
+                root_sub.push_str(&format!("\n    WHERE {}", join_wheres(&subq_wheres)));
             }
-            if let Some(order) = &order_opt {
-                if self.guard.is_safe_order_by(order).is_ok() {
+            total_count_wheres = subq_wheres;
+            if let Some(order) = &order_opt
+                && Guard::check_order_format(order).is_ok() {
                     root_sub.push_str(&format!("\n    ORDER BY {}", self.build_order_by_clause(order, root_alias)));
                 }
-            }
             root_sub.push_str(&format!("\n    LIMIT {}", limit_opt.unwrap()));
             if let Some(offset) = offset_opt {
                 root_sub.push_str(&format!("\n    OFFSET {}", offset));
@@ -195,12 +226,12 @@ impl SqlGenerator {
                 base_sql.push_str(&format!("\n{}", j));
             }
             if !self.joins.is_empty() {
-                base_sql.push_str("\n");
+                base_sql.push('\n');
                 base_sql.push_str(&self.joins.join("\n"));
             }
             if !outer_wheres.is_empty() {
                 base_sql.push_str("\nWHERE ");
-                base_sql.push_str(&outer_wheres.join(" AND "));
+                base_sql.push_str(&join_wheres(&outer_wheres));
             }
             if has_enrich_regular {
                 base_sql.push_str(&format!("\nORDER BY {}._uaq_rn", root_alias));
@@ -214,37 +245,29 @@ impl SqlGenerator {
                 base_sql.push_str(&format!("\n{}", j));
             }
             if !self.joins.is_empty() {
-                base_sql.push_str("\n");
+                base_sql.push('\n');
                 base_sql.push_str(&self.joins.join("\n"));
             }
             if !self.wheres.is_empty() {
                 base_sql.push_str("\nWHERE ");
-                base_sql.push_str(&self.wheres.join(" AND "));
+                base_sql.push_str(&join_wheres(&self.wheres));
             }
             // For list queries collect conditions that affect root row count
             if root.is_list {
-                if let Some(source) = &root.source {
-                    let root_prefix = format!("{}.", source.table_name);
-                    total_count_wheres = self.wheres.iter()
-                        .filter(|w| {
-                            w.starts_with(&root_prefix)
-                                || filter_aliases.iter().any(|a| w.starts_with(&format!("{}.", a)))
-                        })
-                        .cloned()
-                        .collect();
-                }
+                total_count_wheres = std::mem::take(&mut self.wheres).into_iter().filter(|w| filters_root(w)).collect();
             }
             if let Some(source) = &root.source {
                 let _root_real = self.guard.resolve_alias(&source.table_name)?;
                 let root_alias = &source.table_name;
                 let effective_order = source.order.as_deref()
                     .or_else(|| self.guard.get_default_order(root_alias));
-                if let Some(order) = effective_order {
-                    if self.guard.is_safe_order_by(order).is_ok() {
+                if let Some(order) = effective_order
+                    && Guard::check_order_format(order).is_ok() {
                         base_sql.push_str(&format!("\nORDER BY {}", self.build_order_by_clause(order, root_alias)));
                     }
-                }
-                if let Some(limit) = source.limit {
+                // A list without $limit still gets the cap: an unbounded list is a DoS.
+                let default_limit = root.is_list.then_some(crate::parser::MAX_QUERY_LIMIT);
+                if let Some(limit) = source.limit.or(default_limit) {
                     base_sql.push_str(&format!("\nLIMIT {}", limit));
                 }
                 if let Some(offset) = source.offset {
@@ -261,7 +284,7 @@ impl SqlGenerator {
             for line in base_sql.lines() {
                 final_sql.push_str("  ");
                 final_sql.push_str(line);
-                final_sql.push_str("\n");
+                final_sql.push('\n');
             }
             final_sql.push_str(") t");
         } else {
@@ -270,7 +293,7 @@ impl SqlGenerator {
             for line in base_sql.lines() {
                 final_sql.push_str("  ");
                 final_sql.push_str(line);
-                final_sql.push_str("\n");
+                final_sql.push('\n');
             }
             // Ensuring it's only one row for single object
             if root.source.as_ref().and_then(|s| s.limit).is_none() {
@@ -289,14 +312,16 @@ impl SqlGenerator {
                         count_sql.push_str(&format!("\n{}", j));
                     }
                     if !total_count_wheres.is_empty() {
-                        count_sql.push_str(&format!("\nWHERE {}", total_count_wheres.join(" AND ")));
+                        count_sql.push_str(&format!("\nWHERE {}", join_wheres(&total_count_wheres)));
                     }
                     // Only include params that are actually referenced in the total SQL.
                     // The main params map may contain extra params from child nodes
                     // (e.g. default filters on joined tables) that are absent from the
                     // total SQL — binding them would cause PDO HY093.
+                    // Exact placeholder match: a substring test took `:p1` from `:p10`.
+                    let used = placeholders(&count_sql);
                     let referenced: IndexMap<String, Value> = self.params.iter()
-                        .filter(|(key, _)| count_sql.contains(&format!(":{}", key)))
+                        .filter(|(key, _)| used.contains(key.as_str()))
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
                     (Some(count_sql), Some(referenced))

@@ -1,24 +1,35 @@
 use indexmap::IndexMap;
 use serde_json::Value;
-use regex::Regex;
 
 use crate::models::{FilterRule, QueryNode, SourceDef};
 use crate::guard::Guard;
 
-/// Hard cap on LIMIT/OFFSET to prevent accidental or intentional DoS.
-const MAX_QUERY_LIMIT: u64 = 10_000;
+/// LIMIT cap; also the default LIMIT of a list that gives none (DoS guard).
+pub const MAX_QUERY_LIMIT: u64 = 10_000;
+/// Deeper OFFSETs are rejected, not clamped: clamping silently returned the wrong page.
+pub const MAX_QUERY_OFFSET: u64 = 1_000_000;
+/// Query tree size cap: every node adds JOINs/subqueries to one SQL statement.
+pub const MAX_QUERY_NODES: usize = 256;
 
-/// Splits `@source` rule arguments by top-level commas only,
-/// ignoring commas that are inside `(...)` or `[...]`.
+/// Splits `@source` rule arguments by top-level commas only, ignoring commas inside
+/// `(...)`, `[...]`, `{...}` and `'...'` literals (`''` toggles twice, so it stays inside).
 /// Without this, `role: in (1, 2, 3)` would be split into three broken parts.
-fn split_source_args(s: &str) -> Vec<String> {
+pub(crate) fn split_source_args(s: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut depth: i32 = 0;
+    let mut in_quote = false;
     for c in s.chars() {
+        if c == '\'' {
+            in_quote = !in_quote;
+        }
+        if in_quote || c == '\'' {
+            current.push(c);
+            continue;
+        }
         match c {
-            '(' | '[' => { depth += 1; current.push(c); }
-            ')' | ']' => { depth -= 1; current.push(c); }
+            '(' | '[' | '{' => { depth += 1; current.push(c); }
+            ')' | ']' | '}' => { depth -= 1; current.push(c); }
             ',' if depth == 0 => {
                 let t = current.trim().to_string();
                 if !t.is_empty() { parts.push(t); }
@@ -32,14 +43,36 @@ fn split_source_args(s: &str) -> Vec<String> {
     parts
 }
 
-static SOURCE_RE: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| {
-    Regex::new(r"^([a-zA-Z0-9_]+)(?:\[(.*)\])?$").unwrap()
-});
+/// Splits `table[rules]` into the table name and the optional rules text.
+fn split_source(source_str: &str) -> Option<(&str, Option<&str>)> {
+    let (name, rules) = match source_str.split_once('[') {
+        Some((name, rest)) => (name, Some(rest.strip_suffix(']')?)),
+        None => (source_str, None),
+    };
+    // A newline has no place in a source string (it was rejected by the former regex too).
+    if !crate::guard::is_name(name) || rules.is_some_and(|r| r.contains('\n')) {
+        return None;
+    }
+    Some((name, rules))
+}
 
-pub fn parse_source(source_str: &str) -> SourceDef {
-    let caps = SOURCE_RE.captures(source_str).expect("Invalid @source format");
-    let table_name = caps.get(1).map_or("", |m| m.as_str()).to_string();
-    
+/// Splits one `field: <op> value` rule. A rule without `:` is an error, never skipped:
+/// a silently dropped filter returns more rows than the client asked for.
+fn split_rule(part: &str) -> Result<(&str, &str), String> {
+    part.split_once(':')
+        .map(|(field, rest)| (field.trim(), rest.trim()))
+        .ok_or_else(|| format!("Invalid rule '{}': expected 'field: value'", part))
+}
+
+fn parse_count(name: &str, value: &str) -> Result<u64, String> {
+    value.parse::<u64>().map_err(|_| format!("{} must be a non-negative integer, got '{}'", name, value))
+}
+
+pub fn parse_source(source_str: &str) -> Result<SourceDef, String> {
+    let (table_name, rules) = split_source(source_str)
+        .ok_or_else(|| format!("Invalid @source format: {}", source_str))?;
+    let table_name = table_name.to_string();
+
     let mut filters = Vec::new();
     let mut or_groups: Vec<Vec<FilterRule>> = Vec::new();
     let mut limit = None;
@@ -47,110 +80,90 @@ pub fn parse_source(source_str: &str) -> SourceDef {
     let mut order = None;
     let mut join_type = None;
     let mut rel = None;
-    
-    if let Some(rules_match) = caps.get(2) {
-        let rules_str = rules_match.as_str().trim();
-        if !rules_str.is_empty() {
-            // FIX #2: bracket-aware split so "in (1, 2, 3)" is not broken up.
-            for part in split_source_args(rules_str) {
-                if let Some((field, rest)) = part.split_once(':') {
-                    let field = field.trim();
-                    let rest  = rest.trim();
 
-                    match field {
-                        "$limit" => {
-                            // FIX #9: cap LIMIT to prevent DoS via huge result sets.
-                            if let Ok(n) = rest.parse::<u64>() {
-                                limit = Some(n.min(MAX_QUERY_LIMIT));
-                            }
-                        }
-                        "$offset" => {
-                            if let Ok(n) = rest.parse::<u64>() {
-                                offset = Some(n.min(MAX_QUERY_LIMIT));
-                            }
-                        }
-                        "$order" => {
-                            // FIX #3: validate $order at parse time — only "col [ASC|DESC]".
-                            static ORDER_RE: once_cell::sync::Lazy<Regex> =
-                                once_cell::sync::Lazy::new(|| {
-                                    Regex::new(r"(?i)^[a-zA-Z0-9_\.]+(\s+(ASC|DESC))?(\s*,\s*[a-zA-Z0-9_\.]+(\s+(ASC|DESC))?)*$").unwrap()
-                                });
-                            if Guard::check_global_threats(rest).is_ok() && ORDER_RE.is_match(rest) {
-                                order = Some(rest.to_string());
-                            }
-                            // silently discard malformed $order
-                        }
-                        "$join" => {
-                            // FIX #4: only accept known join-type values.
-                            let lower = rest.to_lowercase();
-                            let valid = matches!(lower.trim(),
-                                "left" | "->" | "right" | "<-" |
-                                "inner" | "-><-" | "full" | "<->" | "cross"
-                            );
-                            if valid { join_type = Some(lower.trim().to_string()); }
-                            // silently discard unknown $join values
-                        }
-                        "$rel" => {
-                            // Validate $rel: only alphanumeric + underscore (table/alias names).
-                            static REL_RE: once_cell::sync::Lazy<Regex> =
-                                once_cell::sync::Lazy::new(|| {
-                                    Regex::new(r"^[a-zA-Z0-9_]+$").unwrap()
-                                });
-                            if REL_RE.is_match(rest) {
-                                rel = Some(rest.to_string());
-                            }
-                        }
-                        "$or" => {
-                            let inner = rest.trim_start_matches('[').trim_end_matches(']');
-                            let mut group = Vec::new();
-                            for or_part in split_source_args(inner) {
-                                if let Some((or_field, or_rest)) = or_part.split_once(':') {
-                                    let (operator, value) = parse_operator_and_value(or_rest.trim());
-                                    group.push(FilterRule { field: or_field.trim().to_string(), operator, value });
-                                }
-                            }
-                            if !group.is_empty() {
-                                or_groups.push(group);
-                            }
-                        }
-                        _ => {
-                            let (operator, value) = parse_operator_and_value(rest);
-                            filters.push(FilterRule { field: field.to_string(), operator, value });
-                        }
-                    }
+    for part in split_source_args(rules.unwrap_or("").trim()) {
+        let (field, rest) = split_rule(&part)?;
+        match field {
+            "$limit" => limit = Some(parse_count("$limit", rest)?.min(MAX_QUERY_LIMIT)),
+            "$offset" => {
+                let n = parse_count("$offset", rest)?;
+                if n > MAX_QUERY_OFFSET {
+                    return Err(format!("$offset must not exceed {}", MAX_QUERY_OFFSET));
                 }
+                offset = Some(n);
+            }
+            "$order" => {
+                Guard::check_order_format(rest)?;
+                order = Some(rest.to_string());
+            }
+            "$join" => {
+                let lower = rest.to_lowercase();
+                if !matches!(lower.as_str(), "left" | "->" | "right" | "<-" | "inner" | "-><-" | "full" | "<->" | "cross") {
+                    return Err(format!("Unknown $join type: {}", rest));
+                }
+                join_type = Some(lower);
+            }
+            "$rel" => {
+                if !crate::guard::is_name(rest) {
+                    return Err(format!("Invalid $rel: {}", rest));
+                }
+                rel = Some(rest.to_string());
+            }
+            "$or" => {
+                let inner = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(rest);
+                let mut group = Vec::new();
+                for or_part in split_source_args(inner) {
+                    let (or_field, or_rest) = split_rule(&or_part)?;
+                    let (operator, value) = parse_operator_and_value(or_rest);
+                    group.push(FilterRule { field: or_field.to_string(), operator, value });
+                }
+                if !group.is_empty() {
+                    or_groups.push(group);
+                }
+            }
+            _ => {
+                let (operator, value) = parse_operator_and_value(rest);
+                filters.push(FilterRule { field: field.to_string(), operator, value });
             }
         }
     }
-    
-    SourceDef { table_name, filters, or_groups, limit, offset, order, join_type, rel, from_macro: false }
+
+    Ok(SourceDef { table_name, filters, or_groups, limit, offset, order, join_type, rel, from_macro: false })
 }
 
-fn parse_operator_and_value(input: &str) -> (String, String) {
+/// `'...'` → its text (`''` → `'`); `None` when `s` is not exactly one quoted literal.
+/// A quoted rule value is always text, whatever it contains: callers quote user input.
+pub(crate) fn unquote(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('\'')?.strip_suffix('\'')?;
+    let lone_quote = inner.replace("''", "").contains('\'');
+    (!lone_quote).then(|| inner.replace("''", "'"))
+}
+
+/// Parses the value part of a rule (everything after `field:`) into (operator, value).
+/// Values keep their quotes; they are removed when the value is bound (`unquote`).
+pub(crate) fn parse_operator_and_value(input: &str) -> (String, String) {
     let input = input.trim();
-    if input.eq_ignore_ascii_case("null") {
-        ("is_null".to_string(), String::new())
+    let op = |name: &str, value: &str| (name.to_string(), value.trim().to_string());
+    if unquote(input).is_some() {
+        op("eq", input)
+    } else if input.eq_ignore_ascii_case("null") {
+        op("is_null", "")
     } else if input.eq_ignore_ascii_case("!null") {
-        ("is_not_null".to_string(), String::new())
-    } else if input.starts_with("!:") {
-        ("neq".to_string(), input[2..].trim().to_string())
-    } else if input.starts_with(">") {
-        ("gt".to_string(), input[1..].trim().to_string())
-    } else if input.starts_with("<") {
-        ("lt".to_string(), input[1..].trim().to_string())
-    } else if input.starts_with("~") {
-        ("like".to_string(), input[1..].trim().to_string())
-    } else if input.starts_with("in ") || input.starts_with("IN ") {
-        ("in".to_string(), input[2..].trim().to_string())
+        op("is_not_null", "")
+    } else if let Some(v) = input.strip_prefix("!:") {
+        op("neq", v)
+    } else if let Some(v) = input.strip_prefix('>') {
+        op("gt", v)
+    } else if let Some(v) = input.strip_prefix('<') {
+        op("lt", v)
+    } else if let Some(v) = input.strip_prefix('~') {
+        op("like", v)
+    } else if input.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("in ")) {
+        op("in", &input[3..])
     } else if input.contains("..") {
-        ("between".to_string(), input.to_string())
+        op("between", input)
     } else {
-        let val = if input.starts_with(':') {
-            input[1..].trim().to_string()
-        } else {
-            input.to_string()
-        };
-        ("eq".to_string(), val)
+        op("eq", input.strip_prefix(':').unwrap_or(input))
     }
 }
 
@@ -186,17 +199,62 @@ fn merge_json_objects(base: &mut serde_json::Map<String, Value>, override_map: &
     }
 }
 
+/// Marks a trusted raw SQL expression. Only backend macros may produce it (see
+/// `reject_client_raw`); the generator passes such SQL through unvalidated.
+pub const RAW_PREFIX: &str = "__raw__:";
+
+/// Raw SQL in `@fields` (`{"expression": ...}` or a `__raw__:` string) skips all
+/// whitelist validation, so it is accepted only from backend macros. The client
+/// query is checked before macros are merged in; a client may still select a
+/// macro's expression by its key.
+fn reject_client_raw(v: &Value) -> Result<(), String> {
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map {
+                if k == "@fields" {
+                    let values: Vec<&Value> = match child {
+                        Value::Object(fields) => fields.values().collect(),
+                        Value::Array(items) => items.iter().collect(),
+                        _ => Vec::new(),
+                    };
+                    for fv in values {
+                        let is_raw = fv.is_object()
+                            || fv.as_str().is_some_and(|s| s.starts_with(RAW_PREFIX));
+                        if is_raw {
+                            return Err("@fields: raw SQL expressions are allowed only in backend macros".to_string());
+                        }
+                    }
+                }
+                reject_client_raw(child)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => items.iter().try_for_each(reject_client_raw),
+        _ => Ok(()),
+    }
+}
+
+fn count_nodes(node: &QueryNode) -> usize {
+    1 + node.children.iter().map(count_nodes).sum::<usize>()
+}
+
 pub fn parse_json(json_str: &str, external_macros: Option<&IndexMap<String, Value>>) -> Result<QueryNode, String> {
     let parsed: Value = serde_json::from_str(json_str).map_err(|e| e.to_string())?;
+    reject_client_raw(&parsed)?;
     if let Value::Object(map) = &parsed {
         let empty_macros = IndexMap::new();
         let macros = external_macros.unwrap_or(&empty_macros);
-        if let Some(Value::Object(data_map)) = map.get("@data") {
-            return parse_query_node("@data", data_map, macros, false, None);
+        let root = if let Some(Value::Object(data_map)) = map.get("@data") {
+            parse_query_node("@data", data_map, macros, false, None)?
         } else if let Some(Value::Object(data_list_map)) = map.get("@data[]") {
-            return parse_query_node("@data[]", data_list_map, macros, false, None);
+            parse_query_node("@data[]", data_list_map, macros, false, None)?
+        } else {
+            return Err("Root JSON must contain either '@data' or '@data[]'".to_string());
+        };
+        if count_nodes(&root) > MAX_QUERY_NODES {
+            return Err(format!("Query must not contain more than {} nodes", MAX_QUERY_NODES));
         }
-        return Err("Root JSON must contain either '@data' or '@data[]'".to_string());
+        return Ok(root);
     }
     Err("Root JSON must be an object".to_string())
 }
@@ -210,7 +268,7 @@ fn parse_query_node(name: &str, map: &serde_json::Map<String, Value>, macros: &I
         let base_name = s.split('[').next().unwrap_or(s).trim();
         if macros.contains_key(base_name) {
             macro_name_opt = Some(base_name.to_string());
-            macro_overrides = Some(parse_source(s));
+            macro_overrides = Some(parse_source(s)?);
             working_map.remove("@source");
         }
     }
@@ -224,11 +282,10 @@ fn parse_query_node(name: &str, map: &serde_json::Map<String, Value>, macros: &I
             let mut merged = macro_def.clone();
             merge_json_objects(&mut merged, &working_map);
             working_map = merged;
-            if let Some(overrides) = &macro_overrides {
-                if overrides.join_type.is_some() {
+            if let Some(overrides) = &macro_overrides
+                && overrides.join_type.is_some() {
                     current_inherited_join = overrides.join_type.clone();
                 }
-            }
         } else {
             return Err(format!("Macro '{}' not found", macro_name));
         }
@@ -255,7 +312,7 @@ fn parse_query_node(name: &str, map: &serde_json::Map<String, Value>, macros: &I
         match k.as_str() {
             "@source" => {
                 if let Value::String(s) = v {
-                    let mut src = parse_source(s);
+                    let mut src = parse_source(s)?;
                     if let Some(overrides) = &macro_overrides {
                         // Merge macro overrides into the base source
                         src.filters.extend(overrides.filters.clone());
@@ -284,7 +341,7 @@ fn parse_query_node(name: &str, map: &serde_json::Map<String, Value>, macros: &I
                             Value::Object(obj) => {
                                 match obj.get("expression") {
                                     Some(Value::String(expr)) => {
-                                        node.fields.insert(fk.clone(), format!("__raw__:{}", expr));
+                                        node.fields.insert(fk.clone(), format!("{RAW_PREFIX}{expr}"));
                                     }
                                     _ => {
                                         return Err(format!(

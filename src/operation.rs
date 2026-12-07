@@ -1,15 +1,14 @@
 use indexmap::IndexMap;
 use serde_json::{json, Value};
 
-use crate::guard::Guard;
+use crate::guard::{Guard, WhitelistRule};
 use crate::parser::parse_source;
 
 /// Entry point. `op_value` is either a JSON object or a JSON array.
-pub fn process_operation(
-    op_value: &Value,
-    raw_whitelist: Option<IndexMap<String, Value>>,
-) -> Value {
-    let guard = Guard::new(raw_whitelist);
+pub fn process_operation(op_value: &Value, guard: &Guard) -> Value {
+    if !guard.has_whitelist() {
+        return json!({ "isOk": false, "data": null, "rejected": [], "message": "Whitelist is required" });
+    }
     let mut updates: Vec<Value> = Vec::new();
     let mut inserts: Vec<Value> = Vec::new();
     let mut rejected: Vec<String> = Vec::new();
@@ -38,7 +37,7 @@ pub fn process_operation(
     };
 
     for (source_str, fields_obj) in entries {
-        if let Err(e) = process_entry(source_str, fields_obj, &guard, &mut updates, &mut inserts, &mut rejected) {
+        if let Err(e) = process_entry(source_str, fields_obj, guard, &mut updates, &mut inserts, &mut rejected) {
             return json!({
                 "isOk": false,
                 "data": null,
@@ -59,6 +58,16 @@ pub fn process_operation(
     })
 }
 
+/// Maps a client column name to its real column; `None` if it is not a whitelisted identifier.
+/// Column names are handed to the caller, who writes them into its own UPDATE/INSERT,
+/// so they must be plain identifiers even when the whitelist allows `*`.
+fn real_column(rule: &WhitelistRule, name: &str) -> Option<String> {
+    if !crate::guard::is_identifier(name) {
+        return None;
+    }
+    rule.get_mapping(name)
+}
+
 fn process_entry(
     source_str: &str,
     fields_obj: &serde_json::Map<String, Value>,
@@ -67,44 +76,28 @@ fn process_entry(
     inserts: &mut Vec<Value>,
     rejected: &mut Vec<String>,
 ) -> Result<(), String> {
-    let source = parse_source(source_str);
+    let source = parse_source(source_str)?;
     let table_alias = &source.table_name;
 
+    guard.validate_table(table_alias)?;
     let real_table = guard.resolve_alias(table_alias)?;
-
-    let wl_rule = guard.whitelist.as_ref().and_then(|wl| wl.get(table_alias.as_str()));
+    let rule = guard.table_rule(table_alias)?.ok_or("Whitelist is required")?;
 
     let mut mapped_fields: IndexMap<String, Value> = IndexMap::new();
     for (virtual_col, field_val) in fields_obj {
-        let real_col = if let Some(rule) = wl_rule {
-            rule.get_mapping(virtual_col)
-        } else {
-            Some(virtual_col.clone())
-        };
-
-        match real_col {
+        match real_column(rule, virtual_col) {
             None => rejected.push(virtual_col.clone()),
-            Some(real_col_name) => {
-                if let Value::String(s) = field_val {
-                    Guard::check_global_threats(s).map_err(|e| {
-                        format!("Threat detected in field '{}': {}", virtual_col, e)
-                    })?;
-                }
-                mapped_fields.insert(real_col_name, field_val.clone());
-            }
+            // Values are data: the caller binds them as prepared-statement params.
+            Some(real_col_name) => { mapped_fields.insert(real_col_name, field_val.clone()); }
         }
     }
 
     if !source.filters.is_empty() {
         let mut filter_map: IndexMap<String, Value> = IndexMap::new();
         for filter in &source.filters {
-            let real_filter_col = if let Some(rule) = wl_rule {
-                rule.get_mapping(&filter.field).unwrap_or_else(|| filter.field.clone())
-            } else {
-                filter.field.clone()
-            };
-            Guard::check_global_threats(&filter.value).map_err(|e| {
-                format!("Threat detected in filter '{}': {}", filter.field, e)
+            // A dropped filter would widen the UPDATE, so an unknown column is an error.
+            let real_filter_col = real_column(rule, &filter.field).ok_or_else(|| {
+                format!("Column '{}' does not exist in table '{}'", filter.field, table_alias)
             })?;
             filter_map.insert(real_filter_col, coerce_value(&filter.value));
         }

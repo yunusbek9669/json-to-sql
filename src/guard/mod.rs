@@ -1,8 +1,11 @@
 pub mod threats;
 pub mod validator;
 pub mod formatter;
+pub mod expr;
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use serde_json::value::RawValue;
 use indexmap::{IndexMap, IndexSet};
 use crate::models::FilterRule;
 
@@ -54,17 +57,64 @@ impl WhitelistRule {
     }
 }
 
+/// `[A-Za-z0-9_]+` — table names, aliases, `$rel`.
+pub(crate) fn is_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*` — a plain SQL identifier (no leading digit).
+pub(crate) fn is_identifier(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') && is_name(s)
+}
+
+/// A whitelist table whose rule and key defaults are built on first use. A query touches a
+/// handful of the hundreds of whitelisted tables; building them all up front was most of a
+/// call's cost.
+struct TableEntry {
+    raw: Box<RawValue>,
+    rule: OnceCell<WhitelistRule>,
+    /// Text inside the key's `[...]`: backend default filters and `$order`.
+    key_rules: Option<String>,
+    defaults: OnceCell<(Vec<FilterRule>, Option<String>)>,
+}
+
+impl TableEntry {
+    fn defaults(&self) -> &(Vec<FilterRule>, Option<String>) {
+        self.defaults.get_or_init(|| match &self.key_rules {
+            Some(fs) => (parse_default_filters(fs), parse_default_order_param(fs)),
+            None => (Vec::new(), None),
+        })
+    }
+
+    fn rule(&self) -> &WhitelistRule {
+        self.rule.get_or_init(|| {
+            // `raw` was validated as JSON when the whitelist was parsed.
+            let val: serde_json::Value = serde_json::from_str(self.raw.get()).unwrap_or_default();
+            WhitelistRule::from_value(&val)
+        })
+    }
+}
+
+impl WhitelistRule {
+    /// `[cols]` → Allowed, `{virtual: real}` → Mapping (string values only), else nothing allowed.
+    fn from_value(val: &serde_json::Value) -> Self {
+        if let Some(arr) = val.as_array() {
+            Self::Allowed(arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        } else if let Some(obj) = val.as_object() {
+            Self::Mapping(obj.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+        } else {
+            Self::Allowed(IndexSet::new())
+        }
+    }
+}
+
 pub struct Guard {
-    /// alias -> WhitelistRule
-    pub whitelist: Option<IndexMap<String, WhitelistRule>>,
+    /// alias -> table rule (built lazily); `None` = no whitelist given
+    whitelist: Option<IndexMap<String, TableEntry>>,
     /// alias -> real_table (e.g. "org" -> "structure_organization")
     pub alias_map: HashMap<String, String>,
     /// Set of real table names that have aliases (for enforcement)
     pub aliased_tables: HashSet<String>,
-    /// alias -> backend-defined default filters (from whitelist key syntax "table[status:1]")
-    pub default_filters: HashMap<String, Vec<FilterRule>>,
-    /// alias -> backend-defined default ORDER BY (from whitelist key syntax "table[$order: col ASC]")
-    pub default_order: HashMap<String, String>,
 }
 
 impl Guard {
@@ -79,96 +129,83 @@ impl Guard {
     /// Default filters (inside `[...]`) are applied automatically to every query that uses
     /// the table. The filtered columns do NOT need to appear in the whitelist column list
     /// because these conditions are backend-defined, not user-supplied.
-    pub fn new(raw_whitelist: Option<IndexMap<String, serde_json::Value>>) -> Self {
+    pub fn new(whitelist: Option<IndexMap<String, serde_json::Value>>) -> Self {
+        Self::from_raw(whitelist.map(|wl| {
+            wl.into_iter()
+                .map(|(k, v)| (k, serde_json::value::to_raw_value(&v).expect("a JSON value serializes")))
+                .collect()
+        }))
+    }
+
+    /// Like `new`, with table rules kept as unparsed JSON until a query touches them.
+    pub fn from_raw(raw_whitelist: Option<IndexMap<String, Box<RawValue>>>) -> Self {
         let mut alias_map = HashMap::new();
         let mut aliased_tables = HashSet::new();
-        let mut default_filters: HashMap<String, Vec<FilterRule>> = HashMap::new();
-        let mut default_order: HashMap<String, String> = HashMap::new();
-
-        let whitelist = if let Some(raw) = raw_whitelist {
-            let mut clean_whitelist = IndexMap::new();
+        let whitelist = raw_whitelist.map(|raw| {
+            let mut tables = IndexMap::with_capacity(raw.len());
             for (key, val) in raw {
-                let rule = if let Some(arr) = val.as_array() {
-                    let mut set = IndexSet::new();
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            set.insert(s.to_string());
-                        }
-                    }
-                    WhitelistRule::Allowed(set)
-                } else if let Some(obj) = val.as_object() {
-                    let mut map = IndexMap::new();
-                    for (k, v) in obj {
-                        if let Some(s) = v.as_str() {
-                            map.insert(k.to_string(), s.to_string());
-                        }
-                    }
-                    WhitelistRule::Mapping(map)
-                } else {
-                    WhitelistRule::Allowed(IndexSet::new())
-                };
-
                 // Extract optional "[filter]" suffix from the key
-                let (base_key, filter_str) = if let Some(bracket_pos) = key.find('[') {
-                    let filter_content = if key.ends_with(']') {
-                        key[bracket_pos + 1..key.len() - 1].trim().to_string()
-                    } else {
-                        key[bracket_pos + 1..].trim().to_string()
-                    };
-                    (key[..bracket_pos].trim().to_string(), Some(filter_content))
-                } else {
-                    (key.trim().to_string(), None)
+                let (base_key, filter_str) = match key.split_once('[') {
+                    Some((base, rest)) => (base.trim(), Some(rest.strip_suffix(']').unwrap_or(rest).trim())),
+                    None => (key.trim(), None),
                 };
 
                 // Parse optional ":alias" from base_key
-                let effective_key = if let Some((real_table, alias)) = base_key.split_once(':') {
-                    let real_table = real_table.trim().to_string();
-                    let alias = alias.trim().to_string();
-                    alias_map.insert(alias.clone(), real_table.clone());
-                    aliased_tables.insert(real_table.clone());
-                    alias
-                } else {
-                    base_key
+                let effective_key = match base_key.split_once(':') {
+                    Some((real_table, alias)) => {
+                        let (real_table, alias) = (real_table.trim().to_string(), alias.trim().to_string());
+                        alias_map.insert(alias.clone(), real_table.clone());
+                        aliased_tables.insert(real_table);
+                        alias
+                    }
+                    None => base_key.to_string(),
                 };
 
-                // Parse and store default filters / order if present
-                if let Some(fs) = filter_str {
-                    if !fs.is_empty() {
-                        if let Some(ord) = parse_default_order_param(&fs) {
-                            default_order.insert(effective_key.clone(), ord);
-                        }
-                        let filters = parse_default_filters(&fs);
-                        if !filters.is_empty() {
-                            default_filters.insert(effective_key.clone(), filters);
-                        }
-                    }
-                }
-
-                clean_whitelist.insert(effective_key, rule);
+                tables.insert(effective_key, TableEntry {
+                    raw: val,
+                    rule: OnceCell::new(),
+                    key_rules: filter_str.filter(|fs| !fs.is_empty()).map(str::to_string),
+                    defaults: OnceCell::new(),
+                });
             }
-            Some(clean_whitelist)
-        } else {
-            None
-        };
+            tables
+        });
 
-        Self {
-            whitelist,
-            alias_map,
-            aliased_tables,
-            default_filters,
-            default_order,
+        Self { whitelist, alias_map, aliased_tables }
+    }
+
+    fn entry(&self, alias: &str) -> Option<&TableEntry> {
+        self.whitelist.as_ref()?.get(alias)
+    }
+
+    pub fn has_whitelist(&self) -> bool {
+        self.whitelist.is_some()
+    }
+
+    pub fn has_table(&self, alias: &str) -> bool {
+        self.entry(alias).is_some()
+    }
+
+    /// The rule of `alias`: `Ok(None)` when no whitelist was given (callers that generate SQL
+    /// refuse that case up front), `Err` when the table is not whitelisted.
+    pub fn table_rule(&self, alias: &str) -> Result<Option<&WhitelistRule>, String> {
+        match &self.whitelist {
+            None => Ok(None),
+            Some(wl) => wl.get(alias)
+                .map(|t| Some(t.rule()))
+                .ok_or_else(|| format!("Table '{}' does not exist", alias)),
         }
     }
 
     /// Returns the default filters for a given alias (or empty slice if none).
     pub fn get_default_filters(&self, alias: &str) -> &[FilterRule] {
-        self.default_filters.get(alias).map(|v| v.as_slice()).unwrap_or(&[])
+        self.entry(alias).map_or(&[], |t| t.defaults().0.as_slice())
     }
 
     /// Returns the default ORDER BY for a given alias, if set in the whitelist key.
     /// User-supplied `$order` in `@source` always takes precedence over this.
     pub fn get_default_order(&self, alias: &str) -> Option<&str> {
-        self.default_order.get(alias).map(|s| s.as_str())
+        self.entry(alias).and_then(|t| t.defaults().1.as_deref())
     }
 
     /// Resolves an alias to a real table name.
@@ -193,83 +230,23 @@ impl Guard {
 /// Extracts `$order` value from a whitelist filter string, e.g. "status:1, $order: col ASC".
 /// Returns `None` if absent or value is not safe.
 fn parse_default_order_param(filter_str: &str) -> Option<String> {
-    for part in split_filter_args(filter_str) {
-        if let Some((field, rest)) = part.split_once(':') {
-            if field.trim() == "$order" {
-                let val = rest.trim();
-                // Allow only word chars, dots, and optional trailing ASC/DESC
-                if !val.is_empty()
-                    && val.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == ' ' || c == ',')
-                {
-                    return Some(val.to_string());
-                }
-            }
-        }
-    }
-    None
+    crate::parser::split_source_args(filter_str).into_iter().find_map(|part| {
+        let (field, rest) = part.split_once(':')?;
+        let val = rest.trim();
+        (field.trim() == "$order" && Guard::check_order_format(val).is_ok()).then(|| val.to_string())
+    })
 }
 
-/// Parses a filter string like "status:1, type!:0" into FilterRule vec.
+/// Parses a filter string like "status:1, type: !: 0" into FilterRule vec.
 /// Used for backend-defined default filters in whitelist keys.
 fn parse_default_filters(filter_str: &str) -> Vec<FilterRule> {
-    let mut filters = Vec::new();
-    for part in split_filter_args(filter_str) {
-        if let Some((field, rest)) = part.split_once(':') {
-            let field = field.trim();
-            if field.is_empty() || field.starts_with('$') {
-                continue;
-            }
-            let rest = rest.trim();
-            let (operator, value) = parse_filter_value(rest);
-            filters.push(FilterRule { field: field.to_string(), operator, value });
+    crate::parser::split_source_args(filter_str).into_iter().filter_map(|part| {
+        let (field, rest) = part.split_once(':')?;
+        let field = field.trim();
+        if field.is_empty() || field.starts_with('$') {
+            return None;
         }
-    }
-    filters
-}
-
-/// Splits a filter string by top-level commas (ignoring commas inside `(...)` or `[...]`).
-fn split_filter_args(s: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut depth: i32 = 0;
-    for c in s.chars() {
-        match c {
-            '(' | '[' => { depth += 1; current.push(c); }
-            ')' | ']' => { depth -= 1; current.push(c); }
-            ',' if depth == 0 => {
-                let t = current.trim().to_string();
-                if !t.is_empty() { parts.push(t); }
-                current.clear();
-            }
-            _ => current.push(c),
-        }
-    }
-    let t = current.trim().to_string();
-    if !t.is_empty() { parts.push(t); }
-    parts
-}
-
-/// Parses the value portion of a filter rule (everything after the first `:`).
-fn parse_filter_value(input: &str) -> (String, String) {
-    let input = input.trim();
-    if input.eq_ignore_ascii_case("null") {
-        ("is_null".to_string(), String::new())
-    } else if input.eq_ignore_ascii_case("!null") {
-        ("is_not_null".to_string(), String::new())
-    } else if input.starts_with("!:") {
-        ("neq".to_string(), input[2..].trim().to_string())
-    } else if input.starts_with('>') {
-        ("gt".to_string(), input[1..].trim().to_string())
-    } else if input.starts_with('<') {
-        ("lt".to_string(), input[1..].trim().to_string())
-    } else if input.starts_with('~') {
-        ("like".to_string(), input[1..].trim().to_string())
-    } else if input.to_ascii_lowercase().starts_with("in ") {
-        ("in".to_string(), input[3..].trim().to_string())
-    } else if input.contains("..") {
-        ("between".to_string(), input.to_string())
-    } else {
-        let val = if input.starts_with(':') { input[1..].trim().to_string() } else { input.to_string() };
-        ("eq".to_string(), val)
-    }
+        let (operator, value) = crate::parser::parse_operator_and_value(rest);
+        Some(FilterRule { field: field.to_string(), operator, value })
+    }).collect()
 }

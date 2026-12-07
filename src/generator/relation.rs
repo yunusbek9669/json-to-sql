@@ -143,7 +143,7 @@ impl SqlGenerator {
 
     /// BFS to find shortest path from `from` to `to` through the cached relation graph.
     pub(crate) fn find_relation_path(&self, from: &str, to: &str) -> Option<Vec<String>> {
-        let graph = &self.relation_graph;
+        let graph = self.relation_graph.get_or_init(|| Self::build_relation_graph(&self.relations));
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
 

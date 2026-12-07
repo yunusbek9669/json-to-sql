@@ -100,12 +100,14 @@ $data = $stmt->fetchColumn();          // JSON string
 import ctypes, json
 
 lib = ctypes.CDLL('./libjson_to_sql.so')
-lib.uaq_parse.restype          = ctypes.c_char_p
-lib.uaq_free_string.argtypes   = [ctypes.c_char_p]
+# c_void_p — kutubxona bergan ko'rsatkichning o'zi kerak: c_char_p nusxa qaytaradi va
+# uaq_free_string boshqa xotirani bo'shatib, jarayonni yiqitadi.
+lib.uaq_parse.restype        = ctypes.c_void_p
+lib.uaq_free_string.argtypes = [ctypes.c_void_p]
 
-raw    = lib.uaq_parse(json_in.encode(), wl.encode(), rels.encode(), None)
-result = json.loads(raw.decode())
-lib.uaq_free_string(raw)
+ptr    = lib.uaq_parse(json_in.encode(), wl.encode(), rels.encode(), None)
+result = json.loads(ctypes.string_at(ptr).decode())
+lib.uaq_free_string(ptr)
 ```
 
 #### Node.js (ffi-napi)
@@ -114,14 +116,15 @@ lib.uaq_free_string(raw)
 const ffi  = require('ffi-napi');
 const ref  = require('ref-napi');
 
+// 'pointer' — 'string' nusxa qaytaradi va asl xotirani bo'shatib bo'lmaydi
 const lib = ffi.Library('./libjson_to_sql.so', {
-  uaq_parse:         ['string', ['string','string','string','string']],
-  uaq_free_string:   ['void',   ['string']],
+  uaq_parse:       ['pointer', ['string','string','string','string']],
+  uaq_free_string: ['void',    ['pointer']],
 });
 
-const raw    = lib.uaq_parse(jsonInput, whitelist, relations, null);
-const result = JSON.parse(raw);
-lib.uaq_free_string(raw);
+const ptr    = lib.uaq_parse(jsonInput, whitelist, relations, null);
+const result = JSON.parse(ref.readCString(ptr, 0));
+lib.uaq_free_string(ptr);
 ```
 
 ---
@@ -340,7 +343,7 @@ Tez-tez takrorlanadigan murakkab so'rovlarni oldindan tayyorlab, frontend tomoni
 Frontend uchun qaysi jadvallar, maydonlar va tiplar mavjudligini ko'rsatadi.
 
 ```json
-{ "@info": ["@tables", "@relations"] }
+{ "@info": ["@tables[*]", "@relations"] }
 ```
 
 SQL ni bazaga yuborib natija olasiz:
@@ -363,6 +366,8 @@ SQL ni bazaga yuborib natija olasiz:
 ### 6. @operation — Yozish Operatsiyalari
 
 `@operation` — ma'lumotlarni **yozish** (INSERT / UPDATE) uchun mo'ljallangan endpoint. `@data` kabi SQL generatsiya **qilmaydi** — buning o'rniga whitelist orqali tekshirilgan, real ustun nomlariga moslangan tayyor ma'lumot strukturasini qaytaradi. Backend shu natijadan foydalanib o'z prepared statement larini tuzadi.
+
+> **Qiymatlar — ma'lumot, SQL emas.** Ustun nomlari whitelist bo'yicha tekshiriladi va oddiy identifikator (`[A-Za-z_][A-Za-z0-9_]*`) bo'ladi; qiymatlar esa (`'`, `;`, `--` bo'lsa ham) o'zgarmay qaytadi. Ularni **faqat bind parametr** sifatida ishlating — hech qachon SQL matniga qo'shmang.
 
 #### 6.1. So'rov Formati
 
@@ -564,17 +569,18 @@ try {
 
 ### 7. Xavfsizlik Modeli
 
-UAQ Engine ko'p qatlamli himoya tizimiga ega. Backend **whitelist berishni majburiy** deb hisoblash kerak — whitelist bo'lmasa jadval/ustun mavjudligi tekshirilmaydi.
+UAQ Engine ko'p qatlamli himoya tizimiga ega. Whitelist **majburiy**: berilmasa yoki bo'sh bo'lsa `isOk: false` ("Whitelist is required") — hech qachon "hammasi ochiq" emas.
 
 | Qatlam                 | Himoya                                                                                                      |
 |------------------------|-------------------------------------------------------------------------------------------------------------|
 | **Parameterization**   | Barcha filtr qiymatlari `:p1`, `:p2` — SQL injection imkonsiz                                               |
-| **Whitelist**          | Frontend faqat ruxsat etilgan jadval/ustunlarga murojaat qiladi                                             |
-| **Global tahdid**      | `DROP`, `DELETE`, `UPDATE`, `INSERT`, `SELECT`, `UNION`, `--`, `/* */`, `;` qat'iy bloklanadi               |
-| **Funksiya ro'yxati**  | `@fields` da faqat ruxsat etilgan funksiyalar: `CONCAT`, `TO_CHAR`, `COALESCE`, `CASE WHEN`, `CAST` va h.k. |
-| **$order validatsiya** | Parse vaqtida `^[a-zA-Z0-9_\.]+(\s+(ASC\|DESC))?$` tekshiruvi                                               |
+| **Whitelist**          | Frontend faqat ruxsat etilgan jadval/ustunlarga murojaat qiladi. Whitelist berilmasa — xato (hammasi ochiq emas) |
+| **Ifoda allowlist'i**  | `@fields` ifodasi tokenlarga ajratiladi: har bir so'z — ruxsat etilgan funksiya (`CONCAT`, `TO_CHAR`, `COALESCE` …), kalit so'z (`CASE WHEN`, `IN`, `IS NULL` …), tip (`::text`) yoki joriy jadvalning whitelist ustuni. `SELECT`/`TABLE`/`VALUES`, sxemali chaqiruv, boshqa jadval ustuni (`o.col`), `;`, izoh, `E''`/`$$`, muvozanatsiz qavs — rad |
+| **Raw SQL**            | `{"expression": ...}` faqat backend macro'larida; so'rovda kelsa — rad                                      |
+| **$order validatsiya** | Format `ustun [ASC\|DESC]` + ustun whitelist'da bo'lishi shart                                               |
 | **$join validatsiya**  | Faqat: `left`, `right`, `inner`, `full`, `cross` (va kalit ekvivalentlari)                                  |
-| **$limit cheklovi**    | Maksimal `10 000` — katta so'rovlar avtomatik kesib qo'yiladi                                               |
+| **Qat'iy `@source`**   | Noto'g'ri qoida (`$limit: ten`, `:`siz filtr, noma'lum `$join`, yaroqsiz `$order`/`$rel`) — xato; jim tashlab ketilsa so'ralganidan ko'p qator yoki noto'g'ri sahifa qaytardi |
+| **$limit cheklovi**    | Maksimal `10 000`; `$limit`siz ro'yxat ham `LIMIT 10 000` oladi                                             |
 | **$rel validatsiya**   | Faqat `^[a-zA-Z0-9_]+$` formatda                                                                            |
 | **Alias majburiyati**  | Whitelist'da alias berilgan jadvalni haqiqiy nomi bilan chaqirish rad etiladi                               |
 
@@ -620,20 +626,28 @@ alias[maydon: qiymat, $limit: N, $offset: N, $order: col DIR, $join: tur, $rel: 
 | `>`      | `>`     | `age: > 18`            |
 | `<`      | `<`     | `age: < 65`            |
 | `..`     | BETWEEN | `id: 1000..2000`       |
-| `~`      | LIKE    | `full_name: ~ Aliyev%` |
-| `in`     | IN      | `rank: in (1, 2, 3)`   |
+| `~`      | ILIKE (katta-kichik harf farqsiz) | `full_name: ~ Aliyev%` |
+| `in`     | IN (max 1000 element) | `rank: in (1, 2, 3)`   |
+| `null`   | IS NULL | `deleted_at: null`     |
+| `!null`  | IS NOT NULL | `manager_id: !null` |
+| `'...'`  | `=` (har doim matn) | `name: 'Ali, Vali'` |
 
 ```json
 "@source": "emp[status: 1, id: 61480..66580, full_name: ~ Ali%, rank: in (1, 2, 3), $limit: 20]"
 ```
+
+> **Foydalanuvchi matnini doim `'...'` ichida bering** (`'` → `''`): `full_name: 'Aliyev, Vali'`,
+> `name: ~ 'O''Brien%'`, `code: in ('a,b', 'c')`. Qo'shtirnoq ichidagi vergul/qavs qoidani
+> bo'lmaydi va ichidagi `..`, `null`, `>` operatorga aylanmaydi — qiymat har doim matn.
+> Qo'shtirnoqsiz qiymatdagi vergul keyingi qoida deb o'qiladi (`, $limit: 1` qoida qo'shadi).
 
 #### 2.2. Konfiguratsiya Parametrlari
 
 | Parametr  | Misol             | Izoh                                             |
 |-----------|-------------------|--------------------------------------------------|
 | `$limit`  | `$limit: 20`      | Qaytariladigan maksimal qatorlar (max: 10 000)   |
-| `$offset` | `$offset: 40`     | Skip — sahifalash uchun                          |
-| `$order`  | `$order: id DESC` | `ustun_nomi [ASC\|DESC]` formatida               |
+| `$offset` | `$offset: 40`     | Skip — sahifalash uchun (max: 1 000 000)         |
+| `$order`  | `$order: id DESC` | `ustun_nomi [ASC\|DESC]`; faqat **bitta** ustun (vergul qoidani ajratadi); ustun whitelist'da bo'lishi shart |
 | `$join`   | `$join: inner`    | JOIN turini qo'lda o'zgartirish                  |
 | `$rel`    | `$rel: emp_admin` | Bir necha relation bo'lganda aniq birini tanlash |
 
@@ -1021,7 +1035,7 @@ Agar bir node'ning **barcha** `@fields` qiymatlari aggregate funksiya bo'lsa va 
 #### Misol 5: @info — Tizim Strukturasi
 
 ```json
-{ "@info": ["@tables", "@relations"] }
+{ "@info": ["@tables[*]", "@relations"] }
 ```
 
 ---
@@ -1094,16 +1108,21 @@ SQL ni bazaga yuborib natija olasiz:
 | `Table 'X' does not exist`                      | Whitelist'da jadval yo'q yoki noto'g'ri alias | Whitelist'ga qo'shing yoki alias tekshiring     |
 | `Column 'X' does not exist in table 'Y'`        | Ustun whitelist'da yo'q                       | Whitelist'ga ustunni qo'shing                   |
 | `No connection for A->B`                        | Jadvallar orasida relation yo'q               | Relations'ga qo'shing yoki auto-path tekshiring |
-| `Unsafe or unsupported function call: X`        | Ruxsat etilmagan SQL funksiyasi               | Faqat ruxsat etilgan funksiyalardan foydalaning |
-| `Forbidden SQL operation detected: SELECT`      | @fields da SELECT ishlatilgan                 | Native SQL funksiyalar bilan almashtiring       |
+| `Function 'X' is not allowed`                   | Ruxsat etilmagan SQL funksiyasi               | Faqat ruxsat etilgan funksiyalardan foydalaning |
+| `'X' is not allowed here`                       | @fields da `SELECT`/`ORDER` kabi so'z          | Native SQL funksiyalar bilan almashtiring       |
+| `Invalid rule 'X': expected 'field: value'`     | `@source` qoidasida `:` yo'q                   | `maydon: qiymat` ko'rinishida yozing            |
+| `Macros Parse Error`                            | Backend bergan macros JSON buzuq               | Macro konfiguratsiyasini tuzating               |
 | `parents() string format supports only 1 field` | String formatda bir necha ustun               | `[col1, col2]` yoki `{k:col}` ishlatilsin       |
 
 ### Chegaralar
 
 | Parametr               | Chegara    | Izoh                                            |
 |------------------------|------------|-------------------------------------------------|
-| `$limit`               | max 10 000 | Kattaroq qiymat avtomatik 10 000 ga tushiriladi |
-| `$offset`              | max 10 000 | `$limit` bilan bir xil qoida                    |
+| `$limit`               | max 10 000 | Kattaroq qiymat 10 000 ga tushiriladi; berilmasa ro'yxat uchun 10 000 |
+| `$offset`              | max 1 000 000 | Oshsa — xato (jim kesilmaydi)                 |
+| `IN (...)`             | 1 000 element | Oshsa — xato                                  |
+| So'rov hajmi / tugunlar | 1 MiB / 256 | Oshsa — xato                                  |
+| Base64 fayl            | 20 MiB     | Kattaroq fayl yo'l (path) holida qoladi         |
 | `parents()` chuqurligi | 50         | Tsiklli ma'lumotlarga qarshi himoya             |
 
 ---
@@ -1544,7 +1563,7 @@ $result = $uaq->parse($json, '{}', $relations);  // bo'sh whitelist
 
 **✅ To'g'ri: `@info` dan foydalanib mavjud maydonlarni bilib oling**
 ```json
-{ "@info": ["@tables"] }
+{ "@info": ["@tables[*]"] }
 ```
 Keyin qaytgan `tables` dan qaysi alias va maydonlar borligini bilasiz.
 
@@ -1620,7 +1639,7 @@ alias[
   maydon: in (1, 2, 3)    → IN
 
   $limit:  N               → LIMIT N  (max 10 000)
-  $offset: N               → OFFSET N
+  $offset: N               → OFFSET N  (max 1 000 000)
   $order:  col [ASC|DESC]  → ORDER BY
   $join:   left|right|inner|full|cross
   $rel:    relation_nomi   → aniq relation tanlash

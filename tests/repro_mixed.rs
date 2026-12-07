@@ -47,7 +47,7 @@ fn test_mixed_macro_and_explicit_children() {
     rels.insert("table_macro->table_sub".to_string(), "LEFT JOIN @table ON @1.id = @2.macro_id".to_string());
 
     let root = parser::parse_json(&json_input.to_string(), Some(&macro_map)).unwrap();
-    let mut generator = SqlGenerator::new(Some(wl), Some(rels));
+    let generator = SqlGenerator::new(Some(wl), Some(rels));
     let sql = generator.generate(root).unwrap().sql.unwrap();
     
     println!("SQL:\n{}", sql);

@@ -128,10 +128,10 @@ pub fn process_info_request(
 
                 // Merge with whitelist's own fields for this macro alias
                 let current_source = macro_val.get("@source").and_then(|v| v.as_str());
-                let base_table_alias = current_source.map(|s| crate::parser::parse_source(s).table_name).unwrap_or_else(|| alias.to_string());
+                let base_table_alias = current_source.and_then(|s| crate::parser::parse_source(s).ok()).map(|src| src.table_name).unwrap_or_else(|| alias.to_string());
 
                 if let Some(tm) = table_mappings.get(&base_table_alias) {
-                    process_fields(&val, &tm, &mut final_mappings, false);
+                    process_fields(&val, tm, &mut final_mappings, false);
                 } else {
                     let tm_dummy = TableMapping { real_name: base_table_alias, col_map: HashMap::new(), unrestricted_star: true };
                     process_fields(&val, &tm_dummy, &mut final_mappings, false);
@@ -549,7 +549,7 @@ fn annotate_relation(key: &str, template: &str) -> String {
     }
 
     let lhs = eq_parts[0].trim();
-    let rhs = eq_parts[1].trim().split_whitespace().next().unwrap_or("");
+    let rhs = eq_parts[1].split_whitespace().next().unwrap_or("");
 
     fn ref_col(s: &str) -> Option<(&str, &str)> {
         let s = s.trim_start_matches('(').trim_end_matches(')');
@@ -592,7 +592,7 @@ fn collect_macro_fields(
     let mut fields = IndexMap::new();
     
     let current_source = macro_val.get("@source").and_then(|v| v.as_str());
-    let current_table_alias = current_source.map(|s| crate::parser::parse_source(s).table_name);
+    let current_table_alias = current_source.and_then(|s| crate::parser::parse_source(s).ok()).map(|src| src.table_name);
     
     if let Some(alias) = &current_table_alias {
         if let Some(tm) = table_mappings.get(alias) {
@@ -610,8 +610,8 @@ fn collect_macro_fields(
     if let Some(obj) = macro_val.as_object() {
         // Children
         for (k, v) in obj {
-            if !k.starts_with('@') {
-                if let Some(child_obj) = v.as_object() {
+            if !k.starts_with('@')
+                && let Some(child_obj) = v.as_object() {
                     let is_flatten = child_obj.get("@flatten").and_then(|v| v.as_bool()).unwrap_or(false);
                     if is_flatten {
                         let child_fields = collect_macro_fields(v, table_mappings);
@@ -623,7 +623,6 @@ fn collect_macro_fields(
                         fields.insert(k.clone(), "VIRTUAL:____JSON____".to_string());
                     }
                 }
-            }
         }
     }
     fields

@@ -2,6 +2,7 @@ use crate::models::QueryNode;
 use crate::guard::Guard;
 use super::relation::extract_on_condition;
 use super::SqlGenerator;
+use std::collections::HashMap;
 
 pub(crate) struct LateralResult {
     pub sql: String,
@@ -23,7 +24,7 @@ fn collect_table_refs(expr: &str, out: &mut std::collections::HashSet<String>) {
         } else {
             if c == '.'
                 && !word.is_empty()
-                && word.chars().next().map_or(false, |f| f.is_alphabetic() || f == '_')
+                && word.chars().next().is_some_and(|f| f.is_alphabetic() || f == '_')
             {
                 out.insert(word.clone());
             }
@@ -45,6 +46,9 @@ impl SqlGenerator {
 
         if let Some(source) = &node.source {
             self.guard.validate_table(&source.table_name)?;
+            if let Some(order) = &source.order {
+                self.guard.validate_order(&current_alias, order)?;
+            }
 
             // Skip the JOIN when every field in this node is a local aggregate subquery
             // and there are no source-level filters — the subqueries carry their own
@@ -61,12 +65,8 @@ impl SqlGenerator {
                 && !has_default_filters
                 && self.all_fields_local_agg_check(&node.fields);
 
-            if context.is_none() {
-                self.froms.push(format!("{} AS {}", current_real, current_alias));
-                self.joined_aliases.insert(current_alias.clone());
-            } else if !node.is_list && !skip_join {
-                if !self.joined_aliases.contains(&current_alias) {
-                    let (p_alias, p_real) = context.unwrap();
+            if let Some((p_alias, p_real)) = context {
+                if !node.is_list && !skip_join && !self.joined_aliases.contains(&current_alias) {
                     let is_numeric = node.name.chars().all(|c| c.is_numeric());
                     let rel_hint = if is_numeric { &source.table_name } else { &node.name };
                     let rel_name = source.rel.as_deref().unwrap_or(rel_hint);
@@ -84,7 +84,11 @@ impl SqlGenerator {
                         return Err(format!("No connection for {}->{}", p_alias, &current_alias));
                     }
                 }
+            } else {
+                self.froms.push(format!("{} AS {}", current_real, current_alias));
+                self.joined_aliases.insert(current_alias.clone());
             }
+
             if (context.is_none() || !node.is_list) && !skip_join {
                 // For outer-join children (LEFT/RIGHT/FULL), source filters must go in the
                 // JOIN ON clause — not WHERE — so that rows with no matching child still
@@ -122,7 +126,7 @@ impl SqlGenerator {
                         }
                     }
                 } else {
-                    self.wheres.extend(conditions);
+                    self.wheres.extend(conditions.into_iter().map(|sql| super::Where { alias: current_alias.clone(), sql }));
                 }
             }
         }
@@ -134,17 +138,7 @@ impl SqlGenerator {
         let has_star = node.fields.values().any(|v| v == "*");
         let is_strict_mode = !has_star && !node.fields.is_empty();
 
-        // --- PRIORITY JOIN RESOLUTION ---
-        let mut join_resolutions: std::collections::HashMap<String, (Option<String>, u8)> = std::collections::HashMap::new();
-        for child in &node.children {
-            if let (Some(src), false) = (&child.source, child.is_list) {
-                let priority = if !src.from_macro && src.join_type.is_some() { 1 }
-                              else if src.from_macro && src.join_type.is_some() { 2 }
-                              else { 3 };
-                let entry = join_resolutions.entry(src.table_name.clone()).or_insert((src.join_type.clone(), priority));
-                if priority < entry.1 { *entry = (src.join_type.clone(), priority); }
-            }
-        }
+        let join_resolutions = resolve_join_types(&node.children);
 
         // Collect table aliases referenced as `alias.column` inside selected raw
         // (`__raw__:`) expressions of flattened macro children. Such sibling tables
@@ -156,7 +150,7 @@ impl SqlGenerator {
                 let referenced = node.fields.values().any(|v| child.fields.contains_key(v.as_str()));
                 if !referenced { continue; }
                 for fv in child.fields.values() {
-                    if let Some(raw) = fv.strip_prefix("__raw__:") {
+                    if let Some(raw) = fv.strip_prefix(crate::parser::RAW_PREFIX) {
                         collect_table_refs(raw, &mut raw_referenced_aliases);
                     }
                 }
@@ -207,27 +201,8 @@ impl SqlGenerator {
         
         for (field_key, field_sql) in &node.fields {
             if field_sql == "*" {
-                let mut expanded = Vec::new();
-                let mut use_rtj = false;
-                if let Some(wl) = &self.guard.whitelist {
-                    if let Some(rule) = wl.get(&current_alias) {
-                        if rule.is_allowed("*") { use_rtj = true; }
-                        else {
-                            match rule {
-                                crate::guard::WhitelistRule::Mapping(map) => for (k, v) in map { expanded.push((k.clone(), v.clone())); },
-                                crate::guard::WhitelistRule::Allowed(set) => for k in set { expanded.push((k.clone(), k.clone())); }
-                            }
-                        }
-                    } else { return Err(format!("Table '{}' not in whitelist", current_alias)); }
-                } else { use_rtj = true; }
-
-                if use_rtj { json_args.push(format!("'{}', row_to_json({})", escape_sql_key(field_key), current_alias)); }
-                else {
-                    for (k, sql_val) in expanded {
-                        let exp = self.guard.expand_mapped_fields(&sql_val, &current_alias);
-                        let proc = Guard::auto_prefix_field(&exp, &current_alias, local_aliases_opt);
-                        json_args.push(format!("'{}', {}", escape_sql_key(&k), proc));
-                    }
+                for (k, sql) in self.star_fields(field_key, &current_alias, local_aliases_opt)? {
+                    json_args.push(format!("'{}', {}", escape_sql_key(&k), sql));
                 }
             } else if let Some((parent_col, child_col, fields, is_json, max_depth)) = self.try_parse_parents_local(field_sql) {
                 let col_ref = self.build_parents_local(&parent_col, &child_col, &fields, is_json, max_depth, &current_alias, &current_real)?;
@@ -282,6 +257,23 @@ impl SqlGenerator {
         Ok(json_args)
     }
 
+    /// `"*"` in `@fields`: (output key, SQL) pairs — `row_to_json` when the table allows `*`,
+    /// otherwise every whitelisted column of `alias`.
+    fn star_fields(&self, key: &str, alias: &str, local: Option<&HashMap<String, String>>) -> Result<Vec<(String, String)>, String> {
+        let rule = self.guard.table_rule(alias)?.ok_or("Whitelist is required")?;
+        if rule.is_allowed("*") {
+            return Ok(vec![(key.to_string(), format!("row_to_json({})", alias))]);
+        }
+        let cols: Vec<(String, String)> = match rule {
+            crate::guard::WhitelistRule::Mapping(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            crate::guard::WhitelistRule::Allowed(set) => set.iter().map(|k| (k.clone(), k.clone())).collect(),
+        };
+        Ok(cols.into_iter().map(|(k, sql)| {
+            let exp = self.guard.expand_mapped_fields(&sql, alias);
+            (k, Guard::auto_prefix_field(&exp, alias, local))
+        }).collect())
+    }
+
     /// Processes a single child node: resolves its JOIN type, then either builds a
     /// LATERAL subquery (list child) or recurses via `process_node` and folds its
     /// output into the parent's `local_aliases` / `processed_children`.
@@ -290,20 +282,17 @@ impl SqlGenerator {
         child: &QueryNode,
         current_alias: &str,
         current_real: &str,
-        join_resolutions: &std::collections::HashMap<String, (Option<String>, u8)>,
+        join_resolutions: &HashMap<String, (Option<String>, u8)>,
         local_aliases: &mut std::collections::HashMap<String, String>,
         processed_children: &mut std::collections::HashMap<String, (String, bool)>,
     ) -> Result<(), String> {
-        let mut nc = child.clone();
-        if let Some(src) = &mut nc.source {
-            if let Some((best_jt, _)) = join_resolutions.get(&src.table_name) {
-                if best_jt.is_some() { src.join_type = best_jt.clone(); }
-            }
-        }
+        let nc = with_resolved_join(child, join_resolutions);
 
         if nc.is_list {
             let list_result = self.build_lateral_subquery(&nc, current_alias, current_real)?;
-            let lateral_alias = format!("{}_list", nc.name);
+            // Client keys never become SQL identifiers; the alias comes from the shared counter.
+            self.param_counter += 1;
+            let lateral_alias = format!("_lat{}", self.param_counter);
             self.joins.push(format!("LEFT JOIN LATERAL (\n  {}\n) {} ON true", list_result.sql, lateral_alias));
             processed_children.insert(nc.name.clone(), (format!("{}.array_data", lateral_alias), false));
         } else {
@@ -332,6 +321,10 @@ impl SqlGenerator {
         let source = node.source.as_ref().ok_or("List node must have @source")?;
         let real_table = self.guard.resolve_alias(&source.table_name)?;
         let child_alias = &source.table_name;
+        self.guard.validate_table(child_alias)?;
+        if let Some(order) = &source.order {
+            self.guard.validate_order(child_alias, order)?;
+        }
         
         let mut inner_args = Vec::new();
         let mut inner_aliases = std::collections::HashSet::new();
@@ -342,64 +335,32 @@ impl SqlGenerator {
         let old_froms = std::mem::take(&mut self.froms);
         let old_aliases = std::mem::replace(&mut self.joined_aliases, inner_aliases);
         
-        // Children processing with same priority logic
-        let mut join_resolutions: std::collections::HashMap<String, (Option<String>, u8)> = std::collections::HashMap::new();
+        let join_resolutions = resolve_join_types(&node.children);
         for child in &node.children {
-            if let (Some(src), false) = (&child.source, child.is_list) {
-                let priority = if !src.from_macro && src.join_type.is_some() { 1 } else if src.from_macro && src.join_type.is_some() { 2 } else { 3 };
-                let entry = join_resolutions.entry(src.table_name.clone()).or_insert((src.join_type.clone(), priority));
-                if priority < entry.1 { *entry = (src.join_type.clone(), priority); }
-            }
-        }
-
-        for child in &node.children {
-            let mut nc = child.clone();
-            if let Some(src) = &mut nc.source {
-                if let Some((best_jt, _)) = join_resolutions.get(&src.table_name) {
-                    if best_jt.is_some() { src.join_type = best_jt.clone(); }
-                }
-            }
+            let nc = with_resolved_join(child, &join_resolutions);
             let child_args = self.process_node(&nc, Some((child_alias, &real_table)))?;
             if nc.flatten { inner_args.extend(child_args); }
             else { inner_args.push(format!("'{}', json_build_object({})", escape_sql_key(&nc.name), child_args.join(", "))); }
         }
         
         
+        // (output key, SQL value) pairs. Kept apart from the formatted args so `@mode: values`
+        // can take the value without re-parsing SQL text (a quote in the key would break that).
+        let mut field_pairs: Vec<(String, String)> = Vec::new();
         for (field_key, field_sql) in &node.fields {
             if field_sql == "*" {
-                let mut expanded = Vec::new();
-                let mut use_rtj = false;
-                if let Some(wl) = &self.guard.whitelist {
-                    if let Some(rule) = wl.get(child_alias) {
-                        if rule.is_allowed("*") { use_rtj = true; }
-                        else {
-                            match rule {
-                                crate::guard::WhitelistRule::Mapping(map) => for (k, v) in map { expanded.push((k.clone(), v.clone())); },
-                                crate::guard::WhitelistRule::Allowed(set) => for k in set { expanded.push((k.clone(), k.clone())); }
-                            }
-                        }
-                    } else { return Err(format!("Table '{}' not in whitelist", child_alias)); }
-                } else { use_rtj = true; }
-
-                if use_rtj { inner_args.push(format!("'{}', row_to_json({})", escape_sql_key(field_key), child_alias)); }
-                else {
-                    for (k, sql_val) in expanded {
-                        let exp = self.guard.expand_mapped_fields(&sql_val, child_alias);
-                        let proc = Guard::auto_prefix_field(&exp, child_alias, None);
-                        inner_args.push(format!("'{}', {}", escape_sql_key(&k), proc));
-                    }
-                }
+                field_pairs.extend(self.star_fields(field_key, child_alias, None)?);
             } else if let Some((parent_col, child_col, fields, is_json, max_depth)) = self.try_parse_parents_local(field_sql) {
                 let col_ref = self.build_parents_local(&parent_col, &child_col, &fields, is_json, max_depth, child_alias, &real_table)?;
-                inner_args.push(format!("'{}', {}", escape_sql_key(field_key), col_ref));
+                field_pairs.push((field_key.clone(), col_ref));
             } else if let Some((func, filter_str, col)) = self.try_parse_local_agg(field_sql) {
                 let inline_sql = self.build_local_inline_agg(&func, filter_str, col, child_alias, &real_table, Some((parent_alias, parent_real)))?;
-                inner_args.push(format!("'{}', ({})", escape_sql_key(field_key), inline_sql));
+                field_pairs.push((field_key.clone(), format!("({})", inline_sql)));
             } else {
                 self.guard.validate_field(child_alias, field_sql, None)?;
                 let exp = self.guard.expand_mapped_fields(field_sql, child_alias);
                 let proc = Guard::auto_prefix_field(&exp, child_alias, None);
-                inner_args.push(format!("'{}', {}", escape_sql_key(field_key), proc));
+                field_pairs.push((field_key.clone(), proc));
             }
         }
         
@@ -414,6 +375,7 @@ impl SqlGenerator {
                 // No direct relation — find the BFS path and build intermediate JOINs
                 // inside the lateral, with the outer parent correlated via the first hop.
                 let path = self.find_relation_path(parent_alias, child_alias)
+                    .filter(|p| p.len() >= 2)
                     .ok_or_else(|| format!("No rel for {}->{}", parent_alias, child_alias))?;
 
                 // Correlation: ON condition extracted from the first hop (parent → path[1])
@@ -450,16 +412,12 @@ impl SqlGenerator {
         // instead of json_agg of objects. Only applies when there is exactly one field
         // and no children; falls back to json_build_object otherwise.
         let json_obj = if node.mode.as_deref() == Some("values")
-            && inner_args.len() == 1
+            && field_pairs.len() == 1
             && node.children.is_empty()
         {
-            // inner_args[0] is "'key', value_expr" — extract just the value part
-            inner_args[0]
-                .splitn(2, "', ")
-                .nth(1)
-                .unwrap_or(inner_args[0].as_str())
-                .to_string()
+            field_pairs.swap_remove(0).1
         } else {
+            inner_args.extend(field_pairs.iter().map(|(k, v)| format!("'{}', {}", escape_sql_key(k), v)));
             format!("json_build_object({})", inner_args.join(", "))
         };
         let mut where_parts = vec![join_condition];
@@ -476,7 +434,7 @@ impl SqlGenerator {
                 where_parts.push(format!("({})", or_parts.join(" OR ")));
             }
         }
-        where_parts.extend(inner_wheres);
+        where_parts.extend(inner_wheres.into_iter().map(|w| w.sql));
         
         let mut inner_sql = format!("SELECT {} AS item\n    FROM {} AS {}", json_obj, real_table, child_alias);
         for ij in &inner_joins { inner_sql.push_str(&format!("\n    {}", ij)); }
@@ -484,12 +442,12 @@ impl SqlGenerator {
         
         let effective_order = source.order.as_deref()
             .or_else(|| self.guard.get_default_order(child_alias));
-        if let Some(order) = effective_order {
-            if self.guard.is_safe_order_by(order).is_ok() {
+        if let Some(order) = effective_order
+            && Guard::check_order_format(order).is_ok() {
                 inner_sql.push_str(&format!("\n    ORDER BY {}", self.build_order_by_clause(order, child_alias)));
             }
-        }
-        if let Some(limit) = source.limit { inner_sql.push_str(&format!("\n    LIMIT {}", limit)); }
+        let limit = source.limit.unwrap_or(crate::parser::MAX_QUERY_LIMIT);
+        inner_sql.push_str(&format!("\n    LIMIT {}", limit));
         if let Some(offset) = source.offset { inner_sql.push_str(&format!("\n    OFFSET {}", offset)); }
         
         let sql = format!("SELECT COALESCE(json_agg(sub.item), '[]'::json) AS array_data\n  FROM (\n    {}\n  ) sub", inner_sql);
@@ -509,8 +467,8 @@ impl SqlGenerator {
     //   {nn:name,kk:id} → JSON array, multiple custom mappings  → [{"nn": "...", "kk": "..."}]
     //   name            → plain string (string_agg)             → "root, ..., current"
     //
-    // Optional 4th argument: max recursion depth (default = 10).
-    //   parents(parent_id, id, [name])     → depth = 10
+    // Optional 4th argument: max recursion depth (default = 50).
+    //   parents(parent_id, id, [name])     → depth = 50
     //   parents(parent_id, id, [name], 5)  → depth = 5
     //
     // Keep this number as small as your real hierarchy depth + 1.
@@ -523,25 +481,7 @@ impl SqlGenerator {
         }
         let inner = text[8..text.len() - 1].trim();
 
-        // Split top-level args by comma, respecting bracket depth ([, {, ()
-        let mut parts: Vec<String> = Vec::new();
-        let mut current_part = String::new();
-        let mut depth = 0i32;
-
-        for c in inner.chars() {
-            if c == '[' || c == '{' || c == '(' { depth += 1; }
-            else if c == ']' || c == '}' || c == ')' { depth -= 1; }
-
-            if c == ',' && depth == 0 {
-                parts.push(current_part.trim().to_string());
-                current_part.clear();
-            } else {
-                current_part.push(c);
-            }
-        }
-        if !current_part.trim().is_empty() {
-            parts.push(current_part.trim().to_string());
-        }
+        let parts = crate::parser::split_source_args(inner);
 
         if parts.len() < 3 || parts.len() > 4 {
             return None;
@@ -551,9 +491,6 @@ impl SqlGenerator {
         let child_col   = parts[1].trim().to_string();
         let fields_str  = parts[2].trim().to_string();
 
-        // FIX #8: JSON output key in {key:col} must be a safe identifier.
-        static KEY_RE: once_cell::sync::Lazy<regex::Regex> =
-            once_cell::sync::Lazy::new(|| regex::Regex::new(r"^[a-zA-Z_][a-zA-Z0-9_]*$").unwrap());
 
         let (fields, is_json) = if fields_str.starts_with('{') && fields_str.ends_with('}') {
             // {nn:name, kk:code} → custom key mapping, always JSON array
@@ -564,7 +501,7 @@ impl SqlGenerator {
                     let key = kv.next()?.trim().to_string();
                     let col = kv.next()?.trim().to_string();
                     // Key must be a valid identifier; silently drop invalid pairs.
-                    if key.is_empty() || col.is_empty() || !KEY_RE.is_match(&key) { return None; }
+                    if key.is_empty() || col.is_empty() || !crate::guard::is_identifier(&key) { return None; }
                     Some((key, col))
                 })
                 .collect();
@@ -670,7 +607,7 @@ impl SqlGenerator {
         // Canonical recursive form: CTE reference first in FROM.
         //
         // Two termination guards work together:
-        //   1. _depth < max_depth  — primary stop: user-specified limit (default 10).
+        //   1. _depth < max_depth  — primary stop: user-specified limit (default 50).
         //      Set this to your real hierarchy depth + 1.  This is the cheapest check
         //      and stops bad-data traversals before they scan many rows.
         //   2. _seen array         — cycle stop: prevents revisiting the same ID.
@@ -745,8 +682,8 @@ impl SqlGenerator {
             if let Some(close_idx) = inner.find(']') {
                 filter = Some(inner[1..close_idx].to_string());
                 let rem = inner[close_idx+1..].trim();
-                if rem.starts_with('.') {
-                    col = Some(rem[1..].trim().to_string());
+                if let Some(c) = rem.strip_prefix('.') {
+                    col = Some(c.trim().to_string());
                 } else if !rem.is_empty() {
                     col = Some(rem.to_string());
                 }
@@ -756,10 +693,7 @@ impl SqlGenerator {
             // token is a known table alias — these are not valid column names for local agg.
             let first_token = inner.split('.').next().unwrap_or(inner);
             let base_name   = first_token.split('[').next().unwrap_or(first_token);
-            let is_table = self.guard.whitelist.as_ref()
-                .map(|wl| wl.contains_key(base_name))
-                .unwrap_or(false);
-            if is_table {
+            if self.guard.has_table(base_name) {
                 return None;
             }
             col = Some(inner.to_string());
@@ -815,7 +749,7 @@ impl SqlGenerator {
         let mut extra_wheres = Vec::new();
         if let Some(f) = filter_str {
            let mock_source = format!("{}[{}]", current_alias, f);
-           let src = crate::parser::parse_source(&mock_source);
+           let src = crate::parser::parse_source(&mock_source)?;
            for filter in &src.filters {
                let cond = self.build_condition(current_alias, filter, None)?;
                extra_wheres.push(cond);
@@ -837,3 +771,30 @@ impl SqlGenerator {
     }
 }
 
+
+/// Join priority when several children target the same table:
+/// explicit client `$join` > macro `$join` > the relation's default.
+fn resolve_join_types(children: &[QueryNode]) -> HashMap<String, (Option<String>, u8)> {
+    let mut best: HashMap<String, (Option<String>, u8)> = HashMap::new();
+    for child in children {
+        if let (Some(src), false) = (&child.source, child.is_list) {
+            let priority = match (src.join_type.is_some(), src.from_macro) {
+                (true, false) => 1,
+                (true, true) => 2,
+                (false, _) => 3,
+            };
+            let entry = best.entry(src.table_name.clone()).or_insert((src.join_type.clone(), priority));
+            if priority < entry.1 { *entry = (src.join_type.clone(), priority); }
+        }
+    }
+    best
+}
+
+fn with_resolved_join(child: &QueryNode, resolved: &HashMap<String, (Option<String>, u8)>) -> QueryNode {
+    let mut nc = child.clone();
+    if let Some(src) = &mut nc.source
+        && let Some((Some(jt), _)) = resolved.get(&src.table_name) {
+            src.join_type = Some(jt.clone());
+        }
+    nc
+}

@@ -118,8 +118,8 @@ fn main() {
     let c_rel = CString::new(relations).unwrap();
     let c_mac = CString::new(macros).unwrap();
 
-    let res1_ptr = uaq_parse(c_input1.as_ptr(), c_ws.as_ptr(), c_rel.as_ptr(), c_mac.as_ptr());
-    let res2_ptr = uaq_parse(c_input2.as_ptr(), c_ws.as_ptr(), c_rel.as_ptr(), c_mac.as_ptr());
+    let res1_ptr = unsafe { uaq_parse(c_input1.as_ptr(), c_ws.as_ptr(), c_rel.as_ptr(), c_mac.as_ptr()) };
+    let res2_ptr = unsafe { uaq_parse(c_input2.as_ptr(), c_ws.as_ptr(), c_rel.as_ptr(), c_mac.as_ptr()) };
 
     let res1 = unsafe { CStr::from_ptr(res1_ptr).to_string_lossy().into_owned() };
     let res2 = unsafe { CStr::from_ptr(res2_ptr).to_string_lossy().into_owned() };
