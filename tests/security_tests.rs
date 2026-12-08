@@ -265,6 +265,26 @@ fn oversized_file_is_not_inlined() {
     assert_eq!(v["b"], "data:image/png;base64,cG5n");
 }
 
+/// Each file under the per-file cap is not enough: a list of many paths would still read
+/// gigabytes into the host process. Past the total budget, paths stay paths.
+#[test]
+fn inlined_files_share_a_total_budget() {
+    let dir = std::env::temp_dir().join(format!("uaq_total_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("up")).unwrap();
+    for i in 0..4 {
+        std::fs::File::create(dir.join(format!("up/{i}.png"))).unwrap().set_len(19 << 20).unwrap();
+    }
+    let json = CString::new(r#"["/up/0.png","/up/1.png","/up/2.png","/up/3.png"]"#).unwrap();
+    let (root, prefix) = (CString::new(dir.to_str().unwrap()).unwrap(), CString::new("/up/").unwrap());
+    let out = unsafe { uaq_inject_base64_files(json.as_ptr(), root.as_ptr(), prefix.as_ptr()) };
+    let v: Value = serde_json::from_str(&unsafe { CStr::from_ptr(out) }.to_string_lossy()).unwrap();
+    unsafe { uaq_free_string(out) };
+    std::fs::remove_dir_all(&dir).unwrap();
+    let inlined = v.as_array().unwrap().iter().filter(|x| x.as_str().unwrap().starts_with("data:")).count();
+    assert_eq!(inlined, 3, "64 MiB budget fits three 19 MiB files");
+    assert_eq!(v[3], "/up/3.png");
+}
+
 #[test]
 fn operation_values_are_data_not_sql() {
     // Values are bound by the caller as prepared-statement params, so SQL-looking text is
@@ -301,4 +321,19 @@ fn operation_filters_are_exact_equality() {
         let v = parse(&format!(r#"{{"@operation":{{"u[name: {raw}]":{{"name":"x"}}}}}}"#));
         assert_eq!(v["data"]["update"][0]["filter"]["name"], want, "{raw}: {v}");
     }
+}
+
+/// SQL text the engine writes must mean the same with `standard_conforming_strings` on or off:
+/// with it off, `\'` inside a plain `'...'` is an escaped quote and the literal ends elsewhere.
+#[test]
+fn literals_do_not_depend_on_standard_conforming_strings() {
+    // Client literal with a backslash: rejected (its end depends on the server setting).
+    let v = call(r#"{"@data":{"@source":"u[id: 1]","@fields":{"x":"CONCAT(name, 'a\\', name)"}}}"#, Some(WL), None);
+    assert_eq!(v["isOk"], false, "{v}");
+    // Output keys / child names are written as E'' literals: `\` and `'` both escaped.
+    let v = parse(r#"{"@data":{"@source":"u[id: 1]","@fields":{"a\\'b":"id"},"c\\'":{"@source":"o","@fields":["id"]}}}"#);
+    let sql = v["sql"].as_str().unwrap();
+    assert!(sql.contains(r"E'a\\''b', u.id"), "{sql}");
+    assert!(sql.contains(r"E'c\\''', json_build_object"), "{sql}");
+    assert!(!sql.contains(r"'a\''b'"), "{sql}");
 }

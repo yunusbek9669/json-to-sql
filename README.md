@@ -200,6 +200,27 @@ Haqiqiy DB ustun nomlarini yashirish yoki SQL ifodalarini virtual maydon sifatid
 | Boshqa ifoda                  | `virtual`           |
 | Oddiy ustun                   | bazadagi haqiqiy tip (`information_schema`) |
 
+#### 2.4. Qatorlar Filtri — Kalitdagi `[...]`
+
+Whitelist kaliti mijoz **qaysi qatorlarni** ko'ra olishini ham cheklaydi:
+
+```json
+{
+  "employee:emp[status: 1]":               ["id", "full_name"],
+  "employee_education:edu[deleted: 0, $order: end_year DESC]": ["id", "end_year"]
+}
+```
+
+- Filtr `@source` operatorlari bilan yoziladi (`status: 1`, `type: !: 0`, `id: > 0`, `deleted_at: null`);
+  maydon — **haqiqiy ustun nomi** (ishonchli SQL, mapping qo'llanmaydi).
+- `$order` — standart tartib; mijozning `$order` i undan ustun.
+- Filtr jadvalni o'qiydigan **har bir** SQL'ga qo'shiladi va mijoz uni bekor qila olmaydi
+  (`AND` bilan, `$or` ham tashqarida qoladi): node'ning o'zi, `total`, ichma-ich ro'yxat,
+  lokal aggregat subquery'si, `parents()` rekursiyasi (yashirin ajdod zanjirni to'xtatadi) va
+  BFS orqali o'tiladigan oraliq jadval.
+- Bu **statik** cheklov. Foydalanuvchiga bog'liq doira (masalan "faqat o'z bo'limi") uchun
+  backend har so'rovga o'z whitelist'ini yasashi yoki shunday jadvalni mijozga umuman bermasligi kerak.
+
 ---
 
 ### 3. Relations — Avtomatik JOIN
@@ -599,6 +620,26 @@ UAQ Engine ko'p qatlamli himoya tizimiga ega. Whitelist **majburiy**: berilmasa 
 | **$limit cheklovi**    | Maksimal `10 000`; `$limit`siz ro'yxat ham `LIMIT 10 000` oladi                                             |
 | **$rel validatsiya**   | Faqat `^[a-zA-Z0-9_]+$` formatda                                                                            |
 | **Alias majburiyati**  | Whitelist'da alias berilgan jadvalni haqiqiy nomi bilan chaqirish rad etiladi                               |
+| **Qatorlar filtri**    | Kalitdagi `[...]` jadvalni o'qiydigan har bir SQL'da (`parents`, aggregat, BFS oraliq jadvali ham) — [2.4](#24-qatorlar-filtri--kalitdagi-) |
+| **Mijoz `$join`**      | Faqat `left`/`inner`; `right`/`full`/`cross` faqat macro'da                                                  |
+| **Matn literallari**   | Generator yozgan har bir literal `standard_conforming_strings` qiymatidan qat'i nazar bir xil o'qiladi (`\` bo'lsa — `E''`); mijoz ifodasidagi literalda `\` — rad |
+| **Fayllar (base64)**   | Faqat root ichida (`..`/symlink bilan chiqib bo'lmaydi); bitta fayl ≤ 20 MiB, bir chaqiruvda jami ≤ 64 MiB |
+
+#### Backend mas'uliyati — kutubxona buni QILMAYDI
+
+1. **Ishonchli konfiguratsiya.** Whitelist mapping'lari, relation'lar, macro'lar va kalit filtrlari
+   xom SQL sifatida qabul qilinadi — ular faqat dasturchi yozgan konfiguratsiyadan kelsin,
+   hech qachon foydalanuvchi kiritgan ma'lumotdan yig'ilmasin.
+2. **Har bir berilgan macro mijozga ochiq.** Mijoz uni nomi bilan chaqira oladi — ichki
+   (faqat backend uchun) macro'ni shu chaqiruvga bermang.
+3. **Foydalanuvchiga bog'liq ruxsat.** Whitelist "qaysi jadval/ustun/qator turi" ni cheklaydi,
+   "bu foydalanuvchi qaysi qatorni ko'radi" ni emas — buni backend hal qiladi (2.4 ga qarang).
+4. **Vaqt va hajm.** Chegaralar bor, lekin ichma-ich ro'yxatlar (har biri 10 000 gacha),
+   `ILIKE '%...'` yoki katta `OFFSET` bazani band qila oladi: UAQ so'rovini `statement_timeout`
+   bilan bajaring (masalan `SET LOCAL statement_timeout = '30s'` tranzaksiya ichida) va
+   endpointga so'rovlar sonini cheklang.
+5. **`@operation` natijasi.** Qiymatlarni faqat bind qiling; kim nimani o'zgartira olishini
+   o'zingiz tekshiring.
 
 ---
 
@@ -677,13 +718,16 @@ keltiradi); `>`, `<`, `..`, `in` da kanonik butun son (`5`, `-7`) — son, qolga
 
 **`$join` qiymatlari:**
 
-| Qiymat              | JOIN turi  |
-|---------------------|------------|
-| `left` yoki `->`    | LEFT JOIN  |
-| `right` yoki `<-`   | RIGHT JOIN |
-| `inner` yoki `-><-` | INNER JOIN |
-| `full` yoki `<->`   | FULL JOIN  |
-| `cross`             | CROSS JOIN |
+| Qiymat              | JOIN turi  | Kim ishlata oladi |
+|---------------------|------------|---|
+| `left` yoki `->`    | LEFT JOIN  | mijoz, macro |
+| `inner` yoki `-><-` | INNER JOIN | mijoz, macro |
+| `right` yoki `<-`   | RIGHT JOIN | faqat macro |
+| `full` yoki `<->`   | FULL JOIN  | faqat macro |
+| `cross`             | CROSS JOIN | faqat macro |
+
+Mijoz so'rovida `right`/`full`/`cross` — xato: ular child jadvalning root filtrlariga mos
+kelmaydigan qatorlarini ham qaytaradi.
 
 ---
 
@@ -912,6 +956,8 @@ Natija:
 
 > ⚠️ `parents()` uchun `parent_ustun` va `id_ustun` whitelist'da bo'lishi shart.
 > Tsiklli ma'lumotlarda 50 daraja chegarasi avtomatik qo'llanadi.
+> Jadvalning qatorlar filtri ([2.4](#24-qatorlar-filtri--kalitdagi-)) ajdodlarga ham qo'llanadi:
+> filtrga mos kelmaydigan ajdod va undan yuqorisi zanjirga kirmaydi.
 
 ---
 
@@ -953,7 +999,11 @@ Agar bir node'ning **barcha** `@fields` qiymatlari aggregate funksiya bo'lsa va 
 "max([active: !: 0].salary)"     ← active != 0 bo'lganda maksimal salary
 ```
 
-> ⚠️ Lokal aggregat faqat **bitta darajada** ishlaydi: joriy node ning ota jadvali (`@data` ning manba jadvali) bilan bog'lanadi. Lokal aggregat node'da `@source` filtri bo'lsa, u JOIN qilinadi — barcha maydonlar aggregate bo'lishi talab qilinmaydi.
+> ⚠️ Lokal aggregat faqat **bitta darajada** ishlaydi: ota jadval bilan to'g'ridan-to'g'ri relation (yoki
+> bitta qadamli yo'l) bo'lishi kerak. Node'ning `@source` filtrlari, `$or` guruhlari va jadvalning
+> qatorlar filtri **har bir** aggregat subquery'siga qo'shiladi; node faqat aggregatlardan iborat bo'lsa
+> JOIN qilinmaydi (ota qatorlar ko'paymaydi), shuning uchun bunday node'da `$join` hech narsani o'zgartirmaydi.
+> Aggregat filtri ichida ham `$or` ishlaydi: `count([$or: [year: 2001, year: 2002]])`.
 
 ---
 
@@ -1158,6 +1208,8 @@ Bu so'zlar faqat backend **macro** va whitelist mapping'larida (ishonchli SQL) i
 | `Unknown $join type ...` / `Invalid $rel ...`   | Noma'lum JOIN turi yoki yaroqsiz relation nomi | Jadvaldagi qiymatlardan foydalaning            |
 | `@tables requires a value ...`                  | `@info` da yalang `@tables`                    | `@tables[*]` yoki `@tables[a, b~]`              |
 | `@operation filter 'X' must be 'field: value' ...` | `@operation` filtrida `=` dan boshqa operator | Faqat `maydon: qiymat` yozing                 |
+| `$join: X is not allowed in a client query ...` | Mijoz `right`/`full`/`cross` so'ragan          | `left` yoki `inner`; boshqasi faqat macro'da    |
+| `Backslash is not allowed in string literals`   | Ifodadagi `'...'` ichida `\`                   | Qiymatni filtr (parametr) orqali bering         |
 | `$or is not allowed in @operation ...`          | `@operation` kalitida `$or`                    | Har bir qatorni alohida yozing                  |
 
 ### Chegaralar
@@ -1169,6 +1221,7 @@ Bu so'zlar faqat backend **macro** va whitelist mapping'larida (ishonchli SQL) i
 | `IN (...)`             | 1 000 element | Oshsa — xato                                  |
 | So'rov hajmi / tugunlar | 1 MiB / 256 | Oshsa — xato                                  |
 | Base64 fayl            | 20 MiB     | Kattaroq fayl yo'l (path) holida qoladi         |
+| Base64 jami (1 chaqiruv) | 64 MiB   | Byudjet tugagach qolgan yo'llar o'zgarmaydi     |
 | `parents()` chuqurligi | 50         | Tsiklli ma'lumotlarga qarshi himoya             |
 
 ---

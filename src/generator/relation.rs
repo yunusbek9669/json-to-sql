@@ -190,6 +190,10 @@ impl SqlGenerator {
             if let Some(jt) = override_jt {
                 join = Self::override_join_type(&join, jt);
             }
+            // The last step is the node itself: `process_node` adds its filters.
+            if i + 2 < path.len() {
+                for cond in self.default_conditions(step_to, step_to)? { join.push_str(&format!(" AND {}", cond)); }
+            }
 
             self.joins.push(join);
             self.joined_aliases.insert(step_to.clone());

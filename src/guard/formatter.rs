@@ -121,8 +121,11 @@ fn push_prefixed_word(
     }
     let before = result.trim_end();
     let after_cast = before.ends_with("::") || ends_with_keyword(before, "AS");
+    let extract_field = crate::guard::expr::is_date_part(word)
+        && before.strip_suffix('(').is_some_and(|b| ends_with_keyword(b.trim_end(), "EXTRACT"));
     let keep = word.parse::<f64>().is_ok()
         || crate::guard::expr::is_sql_word(word)
+        || extract_field
         || has_dot_after
         || result.ends_with('.')
         || after_cast;

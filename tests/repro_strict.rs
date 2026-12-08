@@ -38,7 +38,7 @@ fn test_macro_strict_selection() {
             "@source": "emp[status: 1]",
             "@fields": ["*"],
             "position": {
-                "@source": "positionCteTable[is_current: true, $join: <-]",
+                "@source": "positionCteTable[is_current: true, $join: ->]",
                 "@fields": {"red": "test"}
             }
         }
@@ -51,7 +51,7 @@ fn test_macro_strict_selection() {
             "@source": "emp[status: 1]",
             "@fields": ["*"],
             "position": {
-                "@source": "positionCteTable[is_current: true, $join: FULL]",
+                "@source": "positionCteTable[is_current: true, $join: INNER]",
                 "@fields": {
                     "output_id": "id",
                     "my_test_field": "test"

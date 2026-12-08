@@ -177,6 +177,15 @@ pub(crate) fn parse_operator_and_value(input: &str) -> (String, String) {
     }
 }
 
+/// RIGHT/FULL/CROSS on a child return child rows outside the root's filters (and CROSS with ON
+/// is invalid SQL): a client may choose only `left`/`inner`. Macros are trusted.
+fn check_client_join(src: &SourceDef) -> Result<(), String> {
+    match src.join_type.as_deref() {
+        None | Some("left" | "->" | "inner" | "-><-") => Ok(()),
+        Some(jt) => Err(format!("$join: {} is not allowed in a client query (use left or inner)", jt)),
+    }
+}
+
 fn merge_json_objects(base: &mut serde_json::Map<String, Value>, override_map: &serde_json::Map<String, Value>) {
     for (k, v) in override_map {
         let base_val = base.remove(k);
@@ -278,7 +287,9 @@ fn parse_query_node(name: &str, map: &serde_json::Map<String, Value>, macros: &I
         let base_name = s.split('[').next().unwrap_or(s).trim();
         if macros.contains_key(base_name) {
             macro_name_opt = Some(base_name.to_string());
-            macro_overrides = Some(parse_source(s)?);
+            let overrides = parse_source(s)?;
+            check_client_join(&overrides)?;
+            macro_overrides = Some(overrides);
             working_map.remove("@source");
         }
     }
@@ -323,9 +334,11 @@ fn parse_query_node(name: &str, map: &serde_json::Map<String, Value>, macros: &I
             "@source" => {
                 if let Value::String(s) = v {
                     let mut src = parse_source(s)?;
+                    if !current_in_macro { check_client_join(&src)?; }
                     if let Some(overrides) = &macro_overrides {
                         // Merge macro overrides into the base source
                         src.filters.extend(overrides.filters.clone());
+                        src.or_groups.extend(overrides.or_groups.clone());
                         if overrides.limit.is_some() { src.limit = overrides.limit; }
                         if overrides.offset.is_some() { src.offset = overrides.offset; }
                         if overrides.order.is_some() { src.order = overrides.order.clone(); }

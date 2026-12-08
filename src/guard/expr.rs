@@ -51,7 +51,13 @@ const TYPES: &[&str] = &[
 pub(crate) fn is_sql_word(word: &str) -> bool {
     let upper = word.to_ascii_uppercase();
     let u = upper.as_str();
-    FUNCTIONS.contains(&u) || KEYWORDS.contains(&u) || DATE_PARTS.contains(&u) || TRUSTED_ONLY.contains(&u)
+    FUNCTIONS.contains(&u) || KEYWORDS.contains(&u) || TRUSTED_ONLY.contains(&u)
+}
+
+/// True for an `EXTRACT(<part> FROM …)` field. Only in that position is it a word: elsewhere
+/// `year`/`month`/`day` are column names (the validator and the prefixer agree on this).
+pub(crate) fn is_date_part(word: &str) -> bool {
+    DATE_PARTS.contains(&word.to_ascii_uppercase().as_str())
 }
 
 /// True when `word` is a cast target type (used after `::` or `AS`).
@@ -106,6 +112,8 @@ fn lex(s: &str) -> Result<Vec<Tok<'_>>, String> {
                     None => return Err("Unterminated string literal".to_string()),
                     Some(b'\'') if b.get(i + 1) == Some(&b'\'') => i += 2,
                     Some(b'\'') => { i += 1; break; }
+                    // With standard_conforming_strings off, `\'` would not end the literal.
+                    Some(b'\\') => return Err("Backslash is not allowed in string literals".to_string()),
                     Some(_) => i += 1,
                 }
             }
@@ -195,7 +203,7 @@ impl Guard {
         let extract_arg = i >= 2
             && toks[i - 1] == Tok::Op("(")
             && matches!(toks[i - 2], Tok::Word(f) if f.eq_ignore_ascii_case("EXTRACT"));
-        if extract_arg && DATE_PARTS.contains(&upper.as_str()) {
+        if extract_arg && is_date_part(word) {
             return Ok(false);
         }
         if let Some(alias_sql) = local_aliases.and_then(|a| a.get(word)) {

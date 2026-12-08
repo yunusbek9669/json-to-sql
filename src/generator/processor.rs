@@ -1,4 +1,5 @@
-use crate::models::QueryNode;
+use crate::models::{QueryNode, SourceDef};
+use indexmap::IndexMap;
 use crate::guard::Guard;
 use super::relation::extract_on_condition;
 use super::SqlGenerator;
@@ -6,10 +7,6 @@ use std::collections::HashMap;
 
 pub(crate) struct LateralResult {
     pub sql: String,
-}
-
-fn escape_sql_key(key: &str) -> String {
-    key.replace('\'', "''")
 }
 
 /// Scans a raw SQL expression for `alias.column` references and collects the
@@ -50,19 +47,12 @@ impl SqlGenerator {
                 self.guard.validate_order(&current_alias, order)?;
             }
 
-            // Skip the JOIN when every field in this node is a local aggregate subquery
-            // and there are no source-level filters — the subqueries carry their own
-            // correlation condition, so a JOIN in the main query is unnecessary and
-            // would multiply rows (one per related record) causing duplicate results.
-            // If the table has backend-defined default filters, skip_join is disabled
-            // because those filters must be applied as WHERE conditions.
-            let has_default_filters = !self.guard.get_default_filters(&current_alias).is_empty();
+            // A node of only local aggregates needs no JOIN: each subquery carries its own
+            // correlation and every filter of the node (see `build_local_inline_agg`); a JOIN
+            // would multiply the parent's rows, one per related record.
             let skip_join = context.is_some()
                 && !node.is_list
                 && node.children.is_empty()
-                && source.filters.is_empty()
-                && source.or_groups.is_empty()
-                && !has_default_filters
                 && self.all_fields_local_agg_check(&node.fields);
 
             if let Some((p_alias, p_real)) = context {
@@ -102,22 +92,8 @@ impl SqlGenerator {
                         .unwrap_or(false)
                 };
 
-                let mut conditions: Vec<String> = Vec::new();
-                for filter in &source.filters {
-                    conditions.push(self.build_condition(&current_alias, filter, Some(&node.fields))?);
-                }
-                for filter in self.guard.get_default_filters(&current_alias).to_vec() {
-                    conditions.push(self.build_trusted_condition(&current_alias, &filter)?);
-                }
-                for or_group in &source.or_groups {
-                    let mut or_parts = Vec::new();
-                    for filter in or_group {
-                        or_parts.push(self.build_condition(&current_alias, filter, Some(&node.fields))?);
-                    }
-                    if !or_parts.is_empty() {
-                        conditions.push(format!("({})", or_parts.join(" OR ")));
-                    }
-                }
+                let mut conditions = self.source_conditions(&current_alias, source, Some(&node.fields))?;
+                conditions.extend(self.default_conditions(&current_alias, &current_alias)?);
 
                 if append_to_on {
                     if let Some(last_join) = self.joins.last_mut() {
@@ -202,19 +178,19 @@ impl SqlGenerator {
         for (field_key, field_sql) in &node.fields {
             if field_sql == "*" {
                 for (k, sql) in self.star_fields(field_key, &current_alias, local_aliases_opt)? {
-                    json_args.push(format!("'{}', {}", escape_sql_key(&k), sql));
+                    json_args.push(format!("{}, {}", super::sql_text(&k), sql));
                 }
             } else if let Some((parent_col, child_col, fields, is_json, max_depth)) = self.try_parse_parents_local(field_sql) {
                 let col_ref = self.build_parents_local(&parent_col, &child_col, &fields, is_json, max_depth, &current_alias, &current_real)?;
-                json_args.push(format!("'{}', {}", escape_sql_key(field_key), col_ref));
+                json_args.push(format!("{}, {}", super::sql_text(field_key), col_ref));
             } else if let Some((func, filter_str, col)) = self.try_parse_local_agg(field_sql) {
-                let inline_sql = self.build_local_inline_agg(&func, filter_str, col, &current_alias, &current_real, context)?;
-                json_args.push(format!("'{}', ({})", escape_sql_key(field_key), inline_sql));
+                let inline_sql = self.build_local_inline_agg(&func, filter_str, col, (&current_alias, &current_real), context, node.source.as_ref())?;
+                json_args.push(format!("{}, ({})", super::sql_text(field_key), inline_sql));
             } else {
                 self.guard.validate_field(&current_alias, field_sql, local_aliases_opt)?;
                 let exp = self.guard.expand_mapped_fields(field_sql, &current_alias);
                 let proc = Guard::auto_prefix_field(&exp, &current_alias, local_aliases_opt);
-                json_args.push(format!("'{}', {}", escape_sql_key(field_key), proc));
+                json_args.push(format!("{}, {}", super::sql_text(field_key), proc));
             }
         }
         
@@ -236,7 +212,7 @@ impl SqlGenerator {
                             json_args.push(child_sql.clone());
                         }
                     } else if !used_children.contains(&child.name) {
-                        json_args.push(format!("'{}', {}", escape_sql_key(&child.name), child_sql));
+                        json_args.push(format!("{}, {}", super::sql_text(&child.name), child_sql));
                     }
                 }
             }
@@ -249,7 +225,7 @@ impl SqlGenerator {
                             json_args.push(child_sql.clone());
                         }
                     } else if !child.from_macro && !used_children.contains(&child.name) {
-                        json_args.push(format!("'{}', {}", escape_sql_key(&child.name), child_sql));
+                        json_args.push(format!("{}, {}", super::sql_text(&child.name), child_sql));
                     }
                 }
             }
@@ -340,7 +316,7 @@ impl SqlGenerator {
             let nc = with_resolved_join(child, &join_resolutions);
             let child_args = self.process_node(&nc, Some((child_alias, &real_table)))?;
             if nc.flatten { inner_args.extend(child_args); }
-            else { inner_args.push(format!("'{}', json_build_object({})", escape_sql_key(&nc.name), child_args.join(", "))); }
+            else { inner_args.push(format!("{}, json_build_object({})", super::sql_text(&nc.name), child_args.join(", "))); }
         }
         
         
@@ -354,7 +330,7 @@ impl SqlGenerator {
                 let col_ref = self.build_parents_local(&parent_col, &child_col, &fields, is_json, max_depth, child_alias, &real_table)?;
                 field_pairs.push((field_key.clone(), col_ref));
             } else if let Some((func, filter_str, col)) = self.try_parse_local_agg(field_sql) {
-                let inline_sql = self.build_local_inline_agg(&func, filter_str, col, child_alias, &real_table, Some((parent_alias, parent_real)))?;
+                let inline_sql = self.build_local_inline_agg(&func, filter_str, col, (child_alias, &real_table), Some((parent_alias, parent_real)), Some(source))?;
                 field_pairs.push((field_key.clone(), format!("({})", inline_sql)));
             } else {
                 self.guard.validate_field(child_alias, field_sql, None)?;
@@ -394,8 +370,9 @@ impl SqlGenerator {
                     let anchor_real = self.guard.resolve_alias(anchor)?;
                     let to_real = self.guard.resolve_alias(&to_join)?;
                     self.guard.validate_table(&to_join)?;
-                    let j = self.resolve_relation(anchor, &to_join, &anchor_real, &to_real, &to_join)?
+                    let mut j = self.resolve_relation(anchor, &to_join, &anchor_real, &to_real, &to_join)?
                         .ok_or_else(|| format!("No relation for lateral inner join {}->{}", anchor, to_join))?;
+                    for cond in self.default_conditions(&to_join, &to_join)? { j.push_str(&format!(" AND {}", cond)); }
                     self.joins.push(j);
                     self.joined_aliases.insert(to_join);
                 }
@@ -417,23 +394,12 @@ impl SqlGenerator {
         {
             field_pairs.swap_remove(0).1
         } else {
-            inner_args.extend(field_pairs.iter().map(|(k, v)| format!("'{}', {}", escape_sql_key(k), v)));
+            inner_args.extend(field_pairs.iter().map(|(k, v)| format!("{}, {}", super::sql_text(k), v)));
             format!("json_build_object({})", inner_args.join(", "))
         };
         let mut where_parts = vec![join_condition];
-        for filter in &source.filters { where_parts.push(self.build_condition(child_alias, filter, Some(&node.fields))?); }
-        for filter in self.guard.get_default_filters(child_alias).to_vec() {
-            where_parts.push(self.build_trusted_condition(child_alias, &filter)?);
-        }
-        for or_group in &source.or_groups {
-            let mut or_parts = Vec::new();
-            for filter in or_group {
-                or_parts.push(self.build_condition(child_alias, filter, Some(&node.fields))?);
-            }
-            if !or_parts.is_empty() {
-                where_parts.push(format!("({})", or_parts.join(" OR ")));
-            }
-        }
+        where_parts.extend(self.source_conditions(child_alias, source, Some(&node.fields))?);
+        where_parts.extend(self.default_conditions(child_alias, child_alias)?);
         where_parts.extend(inner_wheres.into_iter().map(|w| w.sql));
         
         let mut inner_sql = format!("SELECT {} AS item\n    FROM {} AS {}", json_obj, real_table, child_alias);
@@ -570,6 +536,9 @@ impl SqlGenerator {
         // Expand the PK column name through the whitelist mapping. The FK (parent_col)
         // is only referenced as a CTE alias inside the CTE, so it does not need expansion.
         let id_real = self.guard.expand_mapped_fields(child_col, current_alias);
+        // An ancestor hidden by the whitelist row filter ends the chain: it must not be shown.
+        let rec_filter: String = self.default_conditions(current_alias, &ra)?
+            .iter().map(|c| format!("\n      AND {}", c)).collect();
 
         let mut base_sel: Vec<String> = Vec::new();
         let mut rec_sel:  Vec<String> = Vec::new();
@@ -593,7 +562,7 @@ impl SqlGenerator {
                 let mut seen_keys = std::collections::HashSet::new();
                 fields.iter()
                     .filter(|(k, _)| seen_keys.insert(k.to_string()))
-                    .map(|(key, col)| format!("'{}', {}", escape_sql_key(key), col))
+                    .map(|(key, col)| format!("{}, {}", super::sql_text(key), col))
                     .collect()
             };
             format!("COALESCE(json_agg(json_build_object({}) ORDER BY _depth DESC), '[]'::json)", parts.join(", "))
@@ -634,7 +603,7 @@ impl SqlGenerator {
                 "    JOIN {real} AS {ra} ON {ra}.{id_real} = {cte}.{pid}\n",
                 "      AND {cte}.{pid} IS NOT NULL\n",
                 "      AND {cte}._depth < {mdepth}\n",
-                "      AND NOT ({ra}.{id_real}::text = ANY({cte}._seen))\n",
+                "      AND NOT ({ra}.{id_real}::text = ANY({cte}._seen)){rec_filter}\n",
                 "  )\n",
                 "  SELECT {agg} AS result FROM {cte}\n",
                 ") {lat} ON true"
@@ -649,12 +618,34 @@ impl SqlGenerator {
             rec_sel  = rec_sel.join(", "),
             ra       = ra,
             mdepth   = max_depth,
+            rec_filter = rec_filter,
             agg      = agg,
             lat      = lat,
         );
 
         self.joins.push(lateral);
         Ok(format!("{}.result", lat))
+    }
+
+    /// A client `@source`'s filters and `$or` groups as SQL conditions on `alias`.
+    fn source_conditions(&mut self, alias: &str, src: &SourceDef, fields: Option<&IndexMap<String, String>>) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for filter in &src.filters {
+            out.push(self.build_condition(alias, filter, fields)?);
+        }
+        for group in &src.or_groups {
+            let parts = group.iter().map(|f| self.build_condition(alias, f, fields)).collect::<Result<Vec<_>, _>>()?;
+            if !parts.is_empty() { out.push(format!("({})", parts.join(" OR "))); }
+        }
+        Ok(out)
+    }
+
+    /// The whitelist row filter of `alias` (`table:alias[col: v]`), qualified by `prefix` — the
+    /// name the table has in the SQL being built. Every SQL that reads the table must apply it.
+    pub(crate) fn default_conditions(&mut self, alias: &str, prefix: &str) -> Result<Vec<String>, String> {
+        self.guard.get_default_filters(alias).to_vec().iter()
+            .map(|f| self.build_trusted_condition(prefix, f))
+            .collect()
     }
 
     pub(crate) fn try_parse_local_agg(&self, field_sql: &str) -> Option<(String, Option<String>, Option<String>)> {
@@ -679,7 +670,13 @@ impl SqlGenerator {
         let mut col = None;
 
         if inner.starts_with('[') {
-            if let Some(close_idx) = inner.find(']') {
+            // The matching `]`, not the first one: the filter may hold `$or: [...]`.
+            let mut depth = 0;
+            let close = inner.char_indices().find(|&(_, c)| {
+                depth += match c { '[' => 1, ']' => -1, _ => 0 };
+                depth == 0
+            });
+            if let Some((close_idx, _)) = close {
                 filter = Some(inner[1..close_idx].to_string());
                 let rem = inner[close_idx+1..].trim();
                 if let Some(c) = rem.strip_prefix('.') {
@@ -702,14 +699,16 @@ impl SqlGenerator {
         Some((func.to_string(), filter, col))
     }
 
+    /// `node_source` is the aggregate node's own `@source`: its filters, `$or` and the whitelist
+    /// row filter belong in every subquery, since the node itself is not JOINed.
     pub(crate) fn build_local_inline_agg(
         &mut self,
         func: &str,
         filter_str: Option<String>,
         col: Option<String>,
-        current_alias: &str,
-        current_real: &str,
+        (current_alias, current_real): (&str, &str),
         context: Option<(&str, &str)>,
+        node_source: Option<&SourceDef>,
     ) -> Result<String, String> {
         let (parent_alias, parent_real) = context.ok_or_else(|| format!("Cannot use local aggregate {} at root level", func))?;
 
@@ -746,20 +745,16 @@ impl SqlGenerator {
             }
         };
 
-        let mut extra_wheres = Vec::new();
+        let mut wheres = vec![on_condition];
+        if let Some(src) = node_source {
+            wheres.extend(self.source_conditions(current_alias, src, None)?);
+        }
+        wheres.extend(self.default_conditions(current_alias, current_alias)?);
         if let Some(f) = filter_str {
-           let mock_source = format!("{}[{}]", current_alias, f);
-           let src = crate::parser::parse_source(&mock_source)?;
-           for filter in &src.filters {
-               let cond = self.build_condition(current_alias, filter, None)?;
-               extra_wheres.push(cond);
-           }
+            let src = crate::parser::parse_source(&format!("{}[{}]", current_alias, f))?;
+            wheres.extend(self.source_conditions(current_alias, &src, None)?);
         }
-
-        let mut where_clause = on_condition;
-        if !extra_wheres.is_empty() {
-            where_clause = format!("{} AND {}", where_clause, extra_wheres.join(" AND "));
-        }
+        let where_clause = wheres.join(" AND ");
 
         let table_expr = if current_real == current_alias {
             current_real.to_string()

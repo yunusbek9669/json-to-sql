@@ -1,4 +1,5 @@
 use indexmap::IndexMap;
+use crate::generator::sql_text;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -69,8 +70,7 @@ pub fn process_info_request(
         build_args.push("'tables', COALESCE((SELECT tables_obj FROM tables_json), '{}'::json)".to_string());
     }
     if is_relations {
-        let rel_escaped = included_relations.replace("'", "''");
-        build_args.push(format!("'relations', '{}'::json", rel_escaped));
+        build_args.push(format!("'relations', {}::json", sql_text(&included_relations)));
     }
 
     let sql_query = if is_tables && whitelist_str.is_some() {
@@ -166,16 +166,16 @@ pub fn process_info_request(
         let mut col_pos_values: Vec<String> = Vec::new();
 
         for (tbl_pos, (tbl_alias, cols_val)) in resolved_wl.iter().enumerate() {
-            let tbl_alias_esc = tbl_alias.replace('\'', "''");
-            table_pos_values.push(format!("('{}', {})", tbl_alias_esc, tbl_pos + 1));
+            let tbl_alias_lit = sql_text(tbl_alias);
+            table_pos_values.push(format!("({}, {})", tbl_alias_lit, tbl_pos + 1));
 
             if let Some(cols_obj) = cols_val.as_object() {
                 for (col_pos, col_alias) in cols_obj.keys().enumerate() {
                     if col_alias != "*" {
-                        let col_alias_esc = col_alias.replace('\'', "''");
+
                         col_pos_values.push(format!(
-                            "('{}', '{}', {})",
-                            tbl_alias_esc, col_alias_esc, col_pos + 1
+                            "({}, {}, {})",
+                            tbl_alias_lit, sql_text(col_alias), col_pos + 1
                         ));
                     }
                 }
@@ -197,12 +197,12 @@ pub fn process_info_request(
         let build_args_str = build_args.join(",\n    ");
 
         let wl_final_str = serde_json::to_string(&resolved_wl).unwrap();
-        let wl_escaped = wl_final_str.replace("'", "''");
+        let wl_escaped = sql_text(&wl_final_str);
 
         format!(r#"WITH {tbl_ord},
 {col_ord},
 input_json AS (
-    SELECT '{wl}'::jsonb AS data
+    SELECT {wl}::jsonb AS data
 ),
 parsed_tables AS (
     SELECT

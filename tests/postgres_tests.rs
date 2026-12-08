@@ -50,8 +50,8 @@ fn literal(v: &Value) -> String {
     }
 }
 
-/// `PREPARE name AS <sql with $n>; EXPLAIN EXECUTE name(<args>);` for named `:pN` params.
-fn prepare_and_explain(name: &str, sql: &str, params: &Value) -> String {
+/// (`PREPARE name AS <sql with $n>;`, `EXECUTE name(<args>)`) for named `:pN` params.
+fn prepared(name: &str, sql: &str, params: &Value) -> (String, String) {
     static RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"(^|[^:]):(p\d+)\b").unwrap());
     let mut order: Vec<String> = Vec::new();
@@ -62,15 +62,37 @@ fn prepare_and_explain(name: &str, sql: &str, params: &Value) -> String {
     });
     let args: Vec<String> = order.iter().map(|k| literal(&params[k.as_str()])).collect();
     let exec = if args.is_empty() { format!("EXECUTE {name}") } else { format!("EXECUTE {name}({})", args.join(", ")) };
-    format!("PREPARE {name} AS {positional};\nEXPLAIN {exec};\n")
+    (format!("PREPARE {name} AS {positional};"), exec)
+}
+
+fn prepare_and_explain(name: &str, sql: &str, params: &Value) -> String {
+    let (prepare, exec) = prepared(name, sql, params);
+    format!("{prepare}\nEXPLAIN {exec};\n")
+}
+
+/// Runs `script` in psql (tuples only, unaligned); `None` when no database is configured.
+fn run_psql(script: &str) -> Option<std::process::Output> {
+    let Ok(url) = std::env::var("UAQ_TEST_PG_URL") else {
+        eprintln!("SKIPPED: set UAQ_TEST_PG_URL to check generated SQL against PostgreSQL");
+        return None;
+    };
+    let mut child = Command::new("psql")
+        .args(["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-d", &url])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("psql must be installed");
+    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+    Some(child.wait_with_output().unwrap())
+}
+
+fn psql(script: &str) -> Option<String> {
+    let out = run_psql(script)?;
+    assert!(out.status.success(), "PostgreSQL rejected generated SQL:\n{}\n--- script ---\n{script}",
+        String::from_utf8_lossy(&out.stderr));
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[test]
 fn generated_sql_is_valid_postgresql() {
-    let Ok(url) = std::env::var("UAQ_TEST_PG_URL") else {
-        eprintln!("SKIPPED: set UAQ_TEST_PG_URL to check generated SQL against PostgreSQL");
-        return;
-    };
     let mut script = format!("\\set ON_ERROR_STOP 1\nBEGIN;\n{SCHEMA}");
     for (i, q) in QUERIES.iter().enumerate() {
         let v = compile(q);
@@ -80,13 +102,31 @@ fn generated_sql_is_valid_postgresql() {
         }
     }
     script.push_str("ROLLBACK;\n");
+    psql(&script);
+}
 
-    let mut child = Command::new("psql")
-        .args(["-X", "-q", "-d", &url])
-        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped())
-        .spawn().expect("psql must be installed");
-    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "PostgreSQL rejected generated SQL:\n{}\n--- script ---\n{script}",
-        String::from_utf8_lossy(&out.stderr));
+/// Client output keys reach the SQL as text literals; they must come back unchanged whether
+/// `standard_conforming_strings` is on or off (off: `\'` in a plain literal is a quote).
+#[test]
+fn output_keys_survive_both_string_modes() {
+    let key = r"a\'b";
+    let q = format!(r#"{{"@data":{{"@source":"u[id: 1]","@fields":{{{}:"id"}},{}:{{"@source":"o","@fields":["id"]}}}}}}"#,
+        Value::from(key), Value::from(format!("{key}c")));
+    let v = compile(&q);
+    // PostgreSQL 19+ refuses `off`; older servers still accept it, so test it where possible.
+    let Some(probe) = run_psql("SET standard_conforming_strings = off;") else { return };
+    let modes: &[&str] = if probe.status.success() { &["off", "on"] } else { &["on"] };
+    let mut script = format!("BEGIN;\n{SCHEMA}INSERT INTO users VALUES (1, 'n', NULL);\n");
+    for mode in modes {
+        let (prepare, exec) = prepared(&format!("k_{mode}"), v["sql"].as_str().unwrap(), &v["params"]);
+        script.push_str(&format!("SET LOCAL standard_conforming_strings = {mode};\n{prepare}\n{exec};\n"));
+    }
+    script.push_str("ROLLBACK;\n");
+    let Some(out) = psql(&script) else { return };
+    let rows: Vec<Value> = out.lines().filter(|l| !l.is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), modes.len(), "{out}");
+    for row in rows {
+        assert_eq!(row[key], 1, "{row}");
+        assert!(row.get(format!("{key}c")).is_some(), "{row}");
+    }
 }

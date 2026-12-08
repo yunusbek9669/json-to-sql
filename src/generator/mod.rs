@@ -51,6 +51,17 @@ pub struct SqlGenerator {
     pub(crate) relation_graph: std::cell::OnceCell<HashMap<String, Vec<String>>>,
 }
 
+/// `s` as a SQL text literal that means the same whatever `standard_conforming_strings` is.
+/// A plain `'...'` does only while it holds no `\` (with the setting off, `\'` is an escaped
+/// quote and the literal ends elsewhere), so a backslash switches to `E''`, which escapes both.
+pub(crate) fn sql_text(s: &str) -> String {
+    if s.contains('\\') {
+        format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+}
+
 impl SqlGenerator {
     pub fn new(whitelist: Option<IndexMap<String, serde_json::Value>>, relations: Option<HashMap<String, String>>) -> Self {
         Self::with_guard(Guard::new(whitelist), relations)
